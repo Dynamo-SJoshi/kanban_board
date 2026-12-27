@@ -10,25 +10,28 @@ export default defineConfig({
     tailwindcss(),
     VitePWA({
       registerType: 'autoUpdate',
-      includeAssets: ['favicon.png'],
+      includeAssets: ['favicon.png', 'push-sw.js'],
+      workbox: {
+        importScripts: ['push-sw.js'],
+      },
       manifest: {
         name: 'Northstar Board',
         short_name: 'Northstar',
         description: 'A beautifully designed Kanban board for focused work.',
-        theme_color: '#ffffff',
+        theme_color: '#0f172a',
         icons: [
           {
             src: 'favicon.png',
             sizes: '192x192',
-            type: 'image/png'
+            type: 'image/png',
           },
           {
             src: 'favicon.png',
             sizes: '512x512',
-            type: 'image/png'
-          }
-        ]
-      }
-    })
+            type: 'image/png',
+          },
+        ],
+      },
+    }),
   ],
 })

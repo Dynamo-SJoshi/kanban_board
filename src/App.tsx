@@ -45,13 +45,13 @@ import {
   BellRing,
 } from 'lucide-react'
 import type { Provider, User } from '@supabase/supabase-js'
-import { supabase } from './lib/supabase'
+import { isSupabaseConfigured, supabase } from './lib/supabase'
 
 // Helper to convert VAPID public key
 function urlBase64ToUint8Array(base64String: string) {
   const padding = '='.repeat((4 - (base64String.length % 4)) % 4)
   const base64 = (base64String + padding)
-    .replace(/\-/g, '+')
+    .replace(/-/g, '+')
     .replace(/_/g, '/')
 
   const rawData = window.atob(base64)
@@ -116,24 +116,53 @@ type ActivityLog = {
   details: {
     from_column?: string
     to_column?: string
-    [key: string]: any
+    [key: string]: unknown
   } | null
   created_at: string
 }
 
+function parseLocalDate(dateStr?: string | null): Date | null {
+  if (!dateStr || typeof dateStr !== 'string') return null
+  const trimmed = dateStr.trim()
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(trimmed)
+  if (!match) return null
+  const year = Number(match[1])
+  const month = Number(match[2])
+  const day = Number(match[3])
+  const date = new Date(year, month - 1, day)
+  if (
+    date.getFullYear() !== year ||
+    date.getMonth() !== month - 1 ||
+    date.getDate() !== day
+  ) {
+    return null
+  }
+  date.setHours(0, 0, 0, 0)
+  return date
+}
+
 // Parses JSON-stored custom metadata (due date, description, progress) safely
 function parseCardMetadata(row: CardRow): Card {
-  let description = row.description ?? ''
-  let due = row.due ?? undefined
+  const rawDescription = typeof row.description === 'string' ? row.description.trim() : ''
+  const columnDue = typeof row.due === 'string' && row.due.trim() ? row.due.trim() : undefined
+  let description = rawDescription
+  let due: string | undefined = columnDue
   let progress = 'Yet to be started'
 
-  if (row.description && row.description.startsWith('{') && row.description.endsWith('}')) {
+  if (rawDescription.startsWith('{') && rawDescription.endsWith('}')) {
     try {
-      const parsed = JSON.parse(row.description)
-      description = parsed.description ?? ''
-      due = parsed.due ?? row.due ?? undefined
-      progress = parsed.progress ?? 'Yet to be started'
-    } catch (e) {
+      const parsed: unknown = JSON.parse(rawDescription)
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        const record = parsed as Record<string, unknown>
+        description = typeof record.description === 'string' ? record.description.trim() : ''
+        const jsonDue = typeof record.due === 'string' && record.due.trim() ? record.due.trim() : undefined
+        due = jsonDue ?? columnDue
+        progress =
+          typeof record.progress === 'string' && record.progress.trim()
+            ? record.progress.trim()
+            : 'Yet to be started'
+      }
+    } catch {
       // Fallback if not valid JSON
     }
   }
@@ -143,7 +172,7 @@ function parseCardMetadata(row: CardRow): Card {
     title: row.title,
     description: description || undefined,
     due: due || undefined,
-    classification: row.classification,
+    classification: typeof row.classification === 'string' ? row.classification.trim() : 'Planning',
     position: row.position,
     progress,
   }
@@ -178,7 +207,72 @@ const CLASSIFICATION_STYLES: Record<string, string> = {
 
 const initialColumns: Column[] = []
 
-type AuthMode = 'signin' | 'signup'
+type AuthMode = 'signin' | 'signup' | 'forgot'
+
+type AuthErrorContext =
+  | 'signin'
+  | 'signup'
+  | 'magiclink'
+  | 'forgot'
+  | 'reset'
+  | 'oauth'
+
+function getFriendlyAuthError(error: unknown, context: AuthErrorContext): string {
+  const rawMessage =
+    error && typeof error === 'object' && 'message' in error && typeof (error as { message: unknown }).message === 'string'
+      ? (error as { message: string }).message.toLowerCase()
+      : ''
+
+  const status =
+    error && typeof error === 'object' && 'status' in error && typeof (error as { status: unknown }).status === 'number'
+      ? (error as { status: number }).status
+      : undefined
+
+  if (import.meta.env.DEV && error) {
+    console.warn(`[auth:${context}]`, error)
+  }
+
+  if (
+    rawMessage.includes('network') ||
+    rawMessage.includes('fetch') ||
+    rawMessage.includes('timeout') ||
+    rawMessage.includes('offline')
+  ) {
+    return 'Unable to reach the server. Please check your internet connection and try again.'
+  }
+
+  if (
+    rawMessage.includes('invalid api key') ||
+    rawMessage.includes('api key') ||
+    rawMessage.includes('project not found') ||
+    (status === 401 && rawMessage.includes('key'))
+  ) {
+    return 'The app is not configured correctly right now. Please contact support or check app settings.'
+  }
+
+  if (status !== undefined && status >= 500) {
+    return 'Our authentication service is temporarily unavailable. Please try again in a moment.'
+  }
+
+  if (status === 429 || rawMessage.includes('rate limit') || rawMessage.includes('too many')) {
+    return 'Too many attempts. Please wait a moment and try again.'
+  }
+
+  switch (context) {
+    case 'signin':
+      return 'Incorrect email or password. If you just signed up, please verify your email first.'
+    case 'signup':
+      return "We couldn't create your account right now. Please check your details and try again."
+    case 'magiclink':
+      return "We couldn't send a sign-in link right now. Please try again in a moment."
+    case 'forgot':
+      return "We couldn't send a password reset email right now. Please try again in a moment."
+    case 'reset':
+      return 'Your reset link may have expired, or the password did not meet requirements. Please request a new link.'
+    case 'oauth':
+      return "We couldn't complete sign-in with that provider. Please try again."
+  }
+}
 
 function mapBoardRowsToColumns(columnRows: ColumnRow[], cardRows: CardRow[]) {
   const cardsByColumn = new Map<string, Card[]>()
@@ -211,30 +305,58 @@ function normalizeCardPositions(columnsToNormalize: Column[]) {
   }))
 }
 
-async function updateCardPositions(columnsToSave: Column[]) {
-  const updates = columnsToSave.flatMap((column) =>
-    column.cards.map(async (card, position) => {
-      const { error } = await supabase
-        .from('cards')
-        .update({
-          column_id: column.id,
-          position,
-        })
-        .eq('id', card.id)
+async function updateChangedCardPositions(
+  prevColumns: Column[],
+  nextColumns: Column[],
+  ownerId: string,
+) {
+  const prevMap = new Map<string, { columnId: string; position: number }>()
+  for (const col of prevColumns) {
+    col.cards.forEach((card, position) => {
+      prevMap.set(card.id, { columnId: col.id, position })
+    })
+  }
 
-      if (error) {
-        throw error
+  const updates: Promise<void>[] = []
+  for (const column of nextColumns) {
+    column.cards.forEach((card, position) => {
+      const prev = prevMap.get(card.id)
+      if (!prev || prev.columnId !== column.id || prev.position !== position) {
+        updates.push(
+          (async () => {
+            const { error } = await supabase
+              .from('cards')
+              .update({
+                column_id: column.id,
+                position,
+              })
+              .eq('id', card.id)
+              .eq('owner_id', ownerId)
+
+            if (error) {
+              throw error
+            }
+          })(),
+        )
       }
-    }),
-  )
+    })
+  }
 
+  if (updates.length === 0) return
   await Promise.all(updates)
 }
 
-function AuthScreen() {
+function AuthScreen({
+  isRecoveryMode = false,
+  onRecoveryComplete,
+}: {
+  isRecoveryMode?: boolean
+  onRecoveryComplete?: () => void
+}) {
   const [authMode, setAuthMode] = useState<AuthMode>('signin')
   const [email, setEmail] = useState('')
   const [password, setPassword] = useState('')
+  const [confirmPassword, setConfirmPassword] = useState('')
   const [showPassword, setShowPassword] = useState(false)
   const [isSubmitting, setIsSubmitting] = useState(false)
   const [message, setMessage] = useState('')
@@ -244,59 +366,143 @@ function AuthScreen() {
     event.preventDefault()
     setMessage('')
     setError('')
-    setIsSubmitting(true)
 
-    const result =
-      authMode === 'signin'
-        ? await supabase.auth.signInWithPassword({ email, password })
-        : await supabase.auth.signUp({
-            email,
-            password,
-            options: {
-              emailRedirectTo: window.location.origin,
-            },
-          })
-
-    setIsSubmitting(false)
-
-    if (result.error) {
-      setError(result.error.message)
+    const normalizedEmail = email.trim().toLowerCase()
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(normalizedEmail)) {
+      setError('Enter a valid email address.')
+      return
+    }
+    if (password.length < 6) {
+      setError('Password must be at least 6 characters.')
       return
     }
 
-    setMessage(
-      authMode === 'signin'
-        ? 'Signed in successfully.'
-        : 'Account created. Check your email if confirmation is enabled.',
-    )
+    setIsSubmitting(true)
+    setShowPassword(false)
+
+    try {
+      const result =
+        authMode === 'signin'
+          ? await supabase.auth.signInWithPassword({ email: normalizedEmail, password })
+          : await supabase.auth.signUp({
+              email: normalizedEmail,
+              password,
+              options: {
+                emailRedirectTo: window.location.origin,
+              },
+            })
+
+      if (result.error) {
+        setError(getFriendlyAuthError(result.error, authMode === 'signin' ? 'signin' : 'signup'))
+        return
+      }
+
+      setMessage(
+        authMode === 'signin'
+          ? 'Signed in successfully.'
+          : 'Account created. Check your email if confirmation is enabled.',
+      )
+    } catch (err) {
+      setError(getFriendlyAuthError(err, authMode === 'signin' ? 'signin' : 'signup'))
+    } finally {
+      setIsSubmitting(false)
+    }
+  }
+
+  async function handleForgotPassword(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    setMessage('')
+    setError('')
+
+    const normalizedEmail = email.trim().toLowerCase()
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(normalizedEmail)) {
+      setError('Enter a valid email address to reset your password.')
+      return
+    }
+
+    setIsSubmitting(true)
+    try {
+      const { error: resetError } = await supabase.auth.resetPasswordForEmail(normalizedEmail, {
+        redirectTo: window.location.origin,
+      })
+
+      if (resetError) {
+        setError(getFriendlyAuthError(resetError, 'forgot'))
+        return
+      }
+
+      setMessage('If an account exists for that email, a password reset link has been sent.')
+    } catch (err) {
+      setError(getFriendlyAuthError(err, 'forgot'))
+    } finally {
+      setIsSubmitting(false)
+    }
+  }
+
+  async function handleUpdatePassword(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    setMessage('')
+    setError('')
+
+    if (password.length < 6) {
+      setError('New password must be at least 6 characters.')
+      return
+    }
+    if (password !== confirmPassword) {
+      setError('Passwords do not match.')
+      return
+    }
+
+    setIsSubmitting(true)
+    setShowPassword(false)
+    try {
+      const { error: updateError } = await supabase.auth.updateUser({ password })
+      if (updateError) {
+        setError(getFriendlyAuthError(updateError, 'reset'))
+        return
+      }
+
+      setPassword('')
+      setConfirmPassword('')
+      setMessage('Password updated successfully!')
+      onRecoveryComplete?.()
+    } catch (err) {
+      setError(getFriendlyAuthError(err, 'reset'))
+    } finally {
+      setIsSubmitting(false)
+    }
   }
 
   async function handleMagicLink() {
     setMessage('')
     setError('')
 
-    if (!email.trim()) {
-      setError('Enter your email before requesting a magic link.')
+    const normalizedEmail = email.trim().toLowerCase()
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(normalizedEmail)) {
+      setError('Enter a valid email before requesting a magic link.')
       return
     }
 
     setIsSubmitting(true)
+    try {
+      const { error: magicLinkError } = await supabase.auth.signInWithOtp({
+        email: normalizedEmail,
+        options: {
+          emailRedirectTo: window.location.origin,
+        },
+      })
 
-    const { error: magicLinkError } = await supabase.auth.signInWithOtp({
-      email,
-      options: {
-        emailRedirectTo: window.location.origin,
-      },
-    })
+      if (magicLinkError) {
+        setError(getFriendlyAuthError(magicLinkError, 'magiclink'))
+        return
+      }
 
-    setIsSubmitting(false)
-
-    if (magicLinkError) {
-      setError(magicLinkError.message)
-      return
+      setMessage('If an account exists for that email, a sign-in link has been sent.')
+    } catch (err) {
+      setError(getFriendlyAuthError(err, 'magiclink'))
+    } finally {
+      setIsSubmitting(false)
     }
-
-    setMessage('Magic link sent. Check your email to continue.')
   }
 
   async function handleSocialLogin(provider: Provider) {
@@ -304,17 +510,21 @@ function AuthScreen() {
     setError('')
     setIsSubmitting(true)
 
-    const { error: socialError } = await supabase.auth.signInWithOAuth({
-      provider,
-      options: {
-        redirectTo: window.location.origin,
-      },
-    })
+    try {
+      const { error: socialError } = await supabase.auth.signInWithOAuth({
+        provider,
+        options: {
+          redirectTo: window.location.origin,
+        },
+      })
 
-    setIsSubmitting(false)
-
-    if (socialError) {
-      setError(socialError.message)
+      if (socialError) {
+        setError(getFriendlyAuthError(socialError, 'oauth'))
+      }
+    } catch (err) {
+      setError(getFriendlyAuthError(err, 'oauth'))
+    } finally {
+      setIsSubmitting(false)
     }
   }
 
@@ -371,10 +581,20 @@ function AuthScreen() {
           <div className="mb-5 flex items-start justify-between gap-4">
             <div>
               <p className="text-xs font-semibold uppercase tracking-[0.24em] text-cyan-700 dark:!text-cyan-500">
-                Account
+                {isRecoveryMode
+                  ? 'Security'
+                  : authMode === 'forgot'
+                  ? 'Password reset'
+                  : 'Account'}
               </p>
               <h2 className="mt-1 text-2xl font-semibold tracking-tight text-slate-950 dark:!text-white">
-                {authMode === 'signin' ? 'Welcome back' : 'Create account'}
+                {isRecoveryMode
+                  ? 'Set new password'
+                  : authMode === 'forgot'
+                  ? 'Forgot password'
+                  : authMode === 'signin'
+                  ? 'Welcome back'
+                  : 'Create account'}
               </h2>
             </div>
             <span className="rounded-2xl bg-cyan-50 p-3 text-cyan-700 dark:!bg-cyan-900/40 dark:!text-cyan-400">
@@ -382,8 +602,109 @@ function AuthScreen() {
             </span>
           </div>
 
+          {isRecoveryMode ? (
+            <form className="space-y-3" onSubmit={handleUpdatePassword}>
+              <label className="block">
+                <span className="mb-1.5 block text-xs font-semibold uppercase tracking-[0.18em] text-slate-500 dark:!text-slate-400">
+                  New password
+                </span>
+                <span className="flex items-center gap-3 rounded-2xl border border-slate-200 bg-white px-3 py-2.5 text-slate-400 dark:!border-slate-700 dark:!bg-slate-900/60 focus-within:border-cyan-400 focus-within:ring-1 focus-within:ring-cyan-400 transition-all">
+                  <Lock className="h-4 w-4 shrink-0" />
+                  <input
+                    type={showPassword ? 'text' : 'password'}
+                    value={password}
+                    onChange={(event) => setPassword(event.target.value)}
+                    className="w-full bg-transparent text-sm text-slate-900 outline-none placeholder:text-slate-400 dark:!text-white dark:placeholder:!text-slate-500"
+                    placeholder="At least 6 characters"
+                    minLength={6}
+                    required
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowPassword((prev) => !prev)}
+                    className="rounded-full p-1 text-slate-400 transition-colors hover:bg-slate-100 hover:text-slate-700 shrink-0 cursor-pointer dark:hover:bg-slate-800 dark:hover:text-slate-200"
+                    aria-label={showPassword ? 'Hide password' : 'Show password'}
+                  >
+                    {showPassword ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+                  </button>
+                </span>
+              </label>
+
+              <label className="block">
+                <span className="mb-1.5 block text-xs font-semibold uppercase tracking-[0.18em] text-slate-500 dark:!text-slate-400">
+                  Confirm password
+                </span>
+                <span className="flex items-center gap-3 rounded-2xl border border-slate-200 bg-white px-3 py-2.5 text-slate-400 dark:!border-slate-700 dark:!bg-slate-900/60 focus-within:border-cyan-400 focus-within:ring-1 focus-within:ring-cyan-400 transition-all">
+                  <Lock className="h-4 w-4 shrink-0" />
+                  <input
+                    type={showPassword ? 'text' : 'password'}
+                    value={confirmPassword}
+                    onChange={(event) => setConfirmPassword(event.target.value)}
+                    className="w-full bg-transparent text-sm text-slate-900 outline-none placeholder:text-slate-400 dark:!text-white dark:placeholder:!text-slate-500"
+                    placeholder="Re-enter new password"
+                    minLength={6}
+                    required
+                  />
+                </span>
+              </label>
+
+              <button
+                type="submit"
+                disabled={isSubmitting}
+                className="inline-flex w-full items-center justify-center gap-2 rounded-2xl bg-slate-950 px-4 py-3 text-sm font-semibold text-white transition hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-70 dark:!bg-cyan-600 dark:hover:!bg-cyan-500"
+              >
+                {isSubmitting ? <Loader2 className="h-4 w-4 animate-spin" /> : <KeyRound className="h-4 w-4" />}
+                Update password
+              </button>
+            </form>
+          ) : authMode === 'forgot' ? (
+            <form className="space-y-3" onSubmit={handleForgotPassword}>
+              <p className="text-sm leading-6 text-slate-600 dark:!text-slate-400">
+                Enter your account email and we will send you a link to reset your password.
+              </p>
+
+              <label className="block">
+                <span className="mb-1.5 block text-xs font-semibold uppercase tracking-[0.18em] text-slate-500 dark:!text-slate-400">
+                  Email
+                </span>
+                <span className="flex items-center gap-3 rounded-2xl border border-slate-200 bg-white px-3 py-2.5 text-slate-400 dark:!border-slate-700 dark:!bg-slate-900/60">
+                  <Mail className="h-4 w-4" />
+                  <input
+                    type="email"
+                    value={email}
+                    onChange={(event) => setEmail(event.target.value)}
+                    className="w-full bg-transparent text-sm text-slate-900 outline-none placeholder:text-slate-400 dark:!text-white dark:placeholder:!text-slate-500"
+                    placeholder="you@example.com"
+                    required
+                  />
+                </span>
+              </label>
+
+              <button
+                type="submit"
+                disabled={isSubmitting}
+                className="inline-flex w-full items-center justify-center gap-2 rounded-2xl bg-slate-950 px-4 py-3 text-sm font-semibold text-white transition hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-70 dark:!bg-cyan-600 dark:hover:!bg-cyan-500"
+              >
+                {isSubmitting ? <Loader2 className="h-4 w-4 animate-spin" /> : <Mail className="h-4 w-4" />}
+                Send reset link
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setAuthMode('signin')
+                  setMessage('')
+                  setError('')
+                }}
+                className="w-full py-1.5 text-center text-sm font-semibold text-cyan-700 transition hover:text-cyan-600 dark:!text-cyan-400"
+              >
+                Back to sign in
+              </button>
+            </form>
+          ) : (
+          <>
           <div className="mb-4 grid grid-cols-2 rounded-2xl bg-slate-100 p-1 dark:!bg-slate-900/60">
-            {(['signin', 'signup'] as AuthMode[]).map((mode) => (
+            {(['signin', 'signup'] as const).map((mode) => (
               <button
                 key={mode}
                 type="button"
@@ -422,9 +743,24 @@ function AuthScreen() {
             </label>
 
             <label className="block">
-              <span className="mb-1.5 block text-xs font-semibold uppercase tracking-[0.18em] text-slate-500 dark:!text-slate-400">
-                Password
-              </span>
+              <div className="mb-1.5 flex items-center justify-between gap-2">
+                <span className="block text-xs font-semibold uppercase tracking-[0.18em] text-slate-500 dark:!text-slate-400">
+                  Password
+                </span>
+                {authMode === 'signin' && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setAuthMode('forgot')
+                      setMessage('')
+                      setError('')
+                    }}
+                    className="text-xs font-semibold text-cyan-700 transition hover:text-cyan-600 dark:!text-cyan-400"
+                  >
+                    Forgot password?
+                  </button>
+                )}
+              </div>
               <span className="flex items-center gap-3 rounded-2xl border border-slate-200 bg-white px-3 py-2.5 text-slate-400 dark:!border-slate-700 dark:!bg-slate-900/60 focus-within:border-cyan-400 focus-within:ring-1 focus-within:ring-cyan-400 transition-all">
                 <Lock className="h-4 w-4 shrink-0" />
                 <input
@@ -438,12 +774,7 @@ function AuthScreen() {
                 />
                 <button
                   type="button"
-                  onPointerDown={(e) => {
-                    e.preventDefault() // Keeps the cursor inside the input field while clicking
-                    setShowPassword(true)
-                  }}
-                  onPointerUp={() => setShowPassword(false)}
-                  onPointerLeave={() => setShowPassword(false)}
+                  onClick={() => setShowPassword((prev) => !prev)}
                   className="rounded-full p-1 text-slate-400 transition-colors hover:bg-slate-100 hover:text-slate-700 shrink-0 cursor-pointer dark:hover:bg-slate-800 dark:hover:text-slate-200"
                   aria-label={showPassword ? "Hide password" : "Show password"}
                 >
@@ -503,6 +834,8 @@ function AuthScreen() {
               </button>
             </div>
           </div>
+          </>
+          )}
 
           {message ? (
             <p className="mt-4 rounded-2xl bg-emerald-50 px-4 py-3 text-sm font-medium text-emerald-700 dark:!bg-emerald-900/40 dark:!text-emerald-400">
@@ -520,11 +853,17 @@ function AuthScreen() {
   )
 }
 
+type CardUpdateInput = Omit<Partial<Card>, 'due' | 'description'> & {
+  due?: string | null
+  description?: string | null
+}
+
 type CardProps = {
   card: Card
   columnId: string
+  dragDisabled?: boolean
   onDeleteCard: (columnId: string, cardId: string) => void
-  onUpdateCard: (columnId: string, cardId: string, updates: Partial<Card>) => void
+  onUpdateCard: (columnId: string, cardId: string, updates: CardUpdateInput) => void
 }
 
 function getDueDateAlert(card: Card): { label: string; className: string; isAlert: boolean; isSuccess?: boolean } | null {
@@ -541,12 +880,15 @@ function getDueDateAlert(card: Card): { label: string; className: string; isAler
     }
   }
 
-  const dueTime = new Date(card.due + 'T00:00:00')
+  const dueDate = parseLocalDate(card.due)
+  if (!dueDate) return null
+
   const today = new Date()
   today.setHours(0, 0, 0, 0)
   
-  const diffTime = dueTime.getTime() - today.getTime()
-  const diffDays = Math.ceil(diffTime / (1000 * 60 * 60 * 24))
+  // Use Math.round instead of Math.ceil so DST spring-forward (-0.9583 -> -0 === 0)
+  // never misclassifies yesterday's card as "Due Today".
+  const diffDays = Math.round((dueDate.getTime() - today.getTime()) / (1000 * 60 * 60 * 24))
 
   if (diffDays < 0) {
     return {
@@ -567,15 +909,32 @@ function getDueDateAlert(card: Card): { label: string; className: string; isAler
   return null
 }
 
-const KanbanCard = memo(function KanbanCard({ card, columnId, onDeleteCard, onUpdateCard }: CardProps) {
+const KanbanCard = memo(function KanbanCard({ card, columnId, dragDisabled = false, onDeleteCard, onUpdateCard }: CardProps) {
   const { attributes, listeners, setNodeRef, transform, transition, isDragging } =
     useSortable({
       id: card.id,
       data: { columnId },
+      disabled: dragDisabled,
     })
 
   const [isEditingTitle, setIsEditingTitle] = useState(false)
   const [editingTitle, setEditingTitle] = useState(card.title)
+  const isCommittingTitleRef = useRef(false)
+
+  function commitTitle() {
+    if (isCommittingTitleRef.current) return
+    isCommittingTitleRef.current = true
+    setIsEditingTitle(false)
+    const trimmed = editingTitle.trim()
+    if (trimmed && trimmed !== card.title) {
+      onUpdateCard(columnId, card.id, { title: trimmed })
+    } else {
+      setEditingTitle(card.title)
+    }
+    setTimeout(() => {
+      isCommittingTitleRef.current = false
+    }, 0)
+  }
 
   const style = {
     transform: CSS.Transform.toString(transform),
@@ -623,6 +982,9 @@ const KanbanCard = memo(function KanbanCard({ card, columnId, onDeleteCard, onUp
           aria-label={`Delete ${card.title}`}
           onPointerDown={(event) => {
             event.stopPropagation()
+          }}
+          onClick={(event) => {
+            event.stopPropagation()
             onDeleteCard(columnId, card.id)
           }}
           className="rounded-full p-1.5 transition md:opacity-0 md:group-hover:opacity-100 opacity-100 text-slate-400 hover:bg-slate-100 hover:text-rose-500"
@@ -637,18 +999,10 @@ const KanbanCard = memo(function KanbanCard({ card, columnId, onDeleteCard, onUp
           value={editingTitle}
           onPointerDown={(e) => e.stopPropagation()}
           onChange={(e) => setEditingTitle(e.target.value)}
-          onBlur={() => {
-            setIsEditingTitle(false)
-            if (editingTitle.trim() && editingTitle.trim() !== card.title) {
-              onUpdateCard(columnId, card.id, { title: editingTitle.trim() })
-            }
-          }}
+          onBlur={commitTitle}
           onKeyDown={(e) => {
             if (e.key === 'Enter') {
-              setIsEditingTitle(false)
-              if (editingTitle.trim() && editingTitle.trim() !== card.title) {
-                onUpdateCard(columnId, card.id, { title: editingTitle.trim() })
-              }
+              commitTitle()
             }
           }}
           className="w-full rounded-lg border border-slate-200 bg-slate-50 px-2 py-1 text-sm font-semibold text-slate-900 outline-none focus:border-cyan-400"
@@ -657,6 +1011,7 @@ const KanbanCard = memo(function KanbanCard({ card, columnId, onDeleteCard, onUp
         <h3 
           onClick={(e) => {
             e.stopPropagation()
+            setEditingTitle(card.title)
             setIsEditingTitle(true)
           }}
           className="text-[15px] font-semibold leading-6 text-slate-900 cursor-text hover:bg-slate-50 rounded px-1 -mx-1"
@@ -679,7 +1034,7 @@ const KanbanCard = memo(function KanbanCard({ card, columnId, onDeleteCard, onUp
             type="date"
             value={card.due ?? ''}
             onChange={(e) => {
-              onUpdateCard(columnId, card.id, { due: e.target.value || undefined })
+              onUpdateCard(columnId, card.id, { due: e.target.value || null })
             }}
             className="bg-transparent border-none p-0 outline-none text-xs font-medium text-slate-600 focus:ring-0 w-24 cursor-pointer"
           />
@@ -711,11 +1066,12 @@ const KanbanCard = memo(function KanbanCard({ card, columnId, onDeleteCard, onUp
 
 type ColumnProps = {
   column: Column
+  dragDisabled?: boolean
   newCardTitle: string
   newCardClassification: Classification
   onAddCard: (columnId: string) => void
   onDeleteCard: (columnId: string, cardId: string) => void
-  onUpdateCard: (columnId: string, cardId: string, updates: Partial<Card>) => void
+  onUpdateCard: (columnId: string, cardId: string, updates: CardUpdateInput) => void
   onUpdateWipLimit: (columnId: string, wipLimit: number | undefined) => void
   onDeleteColumn: (columnId: string) => void
   onRenameColumn: (columnId: string, title: string) => void
@@ -728,6 +1084,7 @@ type ColumnProps = {
 
 const KanbanColumn = memo(function KanbanColumn({
   column,
+  dragDisabled = false,
   newCardTitle,
   newCardClassification,
   onAddCard,
@@ -750,10 +1107,6 @@ const KanbanColumn = memo(function KanbanColumn({
 
   const [isEditingWipLimit, setIsEditingWipLimit] = useState(false)
   const [wipInput, setWipInput] = useState(column.wipLimit !== undefined ? String(column.wipLimit) : '')
-
-  useEffect(() => {
-    setWipInput(column.wipLimit !== undefined ? String(column.wipLimit) : '')
-  }, [column.wipLimit])
 
   function saveWipLimit() {
     setIsEditingWipLimit(false)
@@ -853,7 +1206,10 @@ const KanbanColumn = memo(function KanbanColumn({
                 ) : (
                   <button
                     type="button"
-                    onClick={() => setIsEditingWipLimit(true)}
+                    onClick={() => {
+                      setWipInput(column.wipLimit !== undefined ? String(column.wipLimit) : '')
+                      setIsEditingWipLimit(true)
+                    }}
                     className="font-semibold text-slate-600 dark:text-slate-400 underline decoration-dashed decoration-slate-300 underline-offset-4 hover:decoration-cyan-400 transition-colors"
                     title="Tap to set WIP limit"
                   >
@@ -885,6 +1241,7 @@ const KanbanColumn = memo(function KanbanColumn({
               key={card.id}
               card={card}
               columnId={column.id}
+              dragDisabled={dragDisabled}
               onDeleteCard={onDeleteCard}
               onUpdateCard={onUpdateCard}
             />
@@ -963,7 +1320,9 @@ const KanbanColumn = memo(function KanbanColumn({
 
 function App() {
   const [user, setUser] = useState<User | null>(null)
-  const [isAuthLoading, setIsAuthLoading] = useState(true)
+  const [isPasswordRecovery, setIsPasswordRecovery] = useState(false)
+  const [isAuthLoading, setIsAuthLoading] = useState(isSupabaseConfigured)
+  const [isShowingStats, setIsShowingStats] = useState(false)
   const [boardId, setBoardId] = useState<string | null>(null)
   const [isBoardLoading, setIsBoardLoading] = useState(false)
   const [boardError, setBoardError] = useState('')
@@ -988,15 +1347,91 @@ function App() {
 
   const [activityLogs, setActivityLogs] = useState<ActivityLog[]>([])
   const [isHistoryOpen, setIsHistoryOpen] = useState(false)
-  const [undoToast, setUndoToast] = useState<{
-    visible: boolean
-    message: string
-    actionType: 'delete' | 'move'
-    data: any
-  } | null>(null)
+  const [undoToast, setUndoToast] = useState<
+    | { visible: boolean; message: string; actionType: 'info' }
+    | {
+        visible: boolean
+        message: string
+        actionType: 'delete'
+        data: { card: Card; columnId: string; position: number }
+      }
+    | {
+        visible: boolean
+        message: string
+        actionType: 'move'
+        data: {
+          cardId: string
+          fromColumnId: string
+          fromIndex: number
+          toColumnId: string
+        }
+      }
+    | null
+  >(null)
 
-  const deleteTimeoutsRef = useRef<Record<string, ReturnType<typeof setTimeout>>>({})
-  const moveTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const pendingDeletesRef = useRef<
+    Map<
+      string,
+      {
+        timerId: ReturnType<typeof setTimeout>
+        card: Card
+        columnId: string
+        position: number
+        ownerId: string
+      }
+    >
+  >(new Map())
+  const toastTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const prevUserIdRef = useRef<string | null>(null)
+  const boardLoadInFlightRef = useRef<Map<string, Promise<BoardRow>>>(new Map())
+  const countedEarlyIdsRef = useRef<Set<string>>(new Set())
+
+  const showToastWithTimeout = useCallback(
+    (
+      nextToast:
+        | { visible: boolean; message: string; actionType: 'info' }
+        | {
+            visible: boolean
+            message: string
+            actionType: 'delete'
+            data: { card: Card; columnId: string; position: number }
+          }
+        | {
+            visible: boolean
+            message: string
+            actionType: 'move'
+            data: {
+              cardId: string
+              fromColumnId: string
+              fromIndex: number
+              toColumnId: string
+            }
+          },
+      durationMs = 6000,
+    ) => {
+      if (toastTimeoutRef.current) {
+        clearTimeout(toastTimeoutRef.current)
+      }
+      setUndoToast(nextToast)
+      toastTimeoutRef.current = setTimeout(() => {
+        setUndoToast((curr) => (curr === nextToast ? null : curr))
+        toastTimeoutRef.current = null
+      }, durationMs)
+    },
+    [],
+  )
+
+  const flushPendingDeletes = useCallback(async () => {
+    const entries = Array.from(pendingDeletesRef.current.values())
+    pendingDeletesRef.current.clear()
+    entries.forEach((e) => clearTimeout(e.timerId))
+    if (entries.length === 0) return
+    await Promise.allSettled(
+      entries.map((e) =>
+        supabase.from('cards').delete().eq('id', e.card.id).eq('owner_id', e.ownerId),
+      ),
+    )
+  }, [])
 
   // Check if push is already enabled
   useEffect(() => {
@@ -1050,15 +1485,14 @@ function App() {
       if (error) throw error
 
       setIsPushEnabled(true)
-      setUndoToast({
+      showToastWithTimeout({
         visible: true,
         message: 'Push notifications enabled!',
-        actionType: 'move', // Reusing the toast type just to display
-        data: { prevColumns: columnsRef.current } 
-      })
-    } catch (err: any) {
+        actionType: 'info',
+      }, 4500)
+    } catch (err: unknown) {
       console.error('Failed to subscribe:', err)
-      setBoardError(err.message || 'Failed to subscribe to push notifications.')
+      setBoardError(err instanceof Error ? err.message : 'Failed to subscribe to push notifications.')
     } finally {
       setIsSubscribing(false)
     }
@@ -1100,24 +1534,67 @@ function App() {
     }
   }, [isDarkMode, user])
 
+  const resetUserScopedState = useCallback((clearRecovery: boolean) => {
+    if (toastTimeoutRef.current) {
+      clearTimeout(toastTimeoutRef.current)
+      toastTimeoutRef.current = null
+    }
+    countedEarlyIdsRef.current.clear()
+    setBoardId(null)
+    setColumns(initialColumns)
+    setNewCardTitles({})
+    setNewCardClassifications({})
+    setNewColumnTitle('')
+    setSearchQuery('')
+    setSearchFilter('all')
+    setSortByDueDate(false)
+    setIsShowingStats(false)
+    setIsMenuOpen(false)
+    setIsHistoryOpen(false)
+    setActivityLogs([])
+    setEarlyCompletionsCount(0)
+    setBoardError('')
+    setUndoToast(null)
+    setIsBoardLoading(false)
+    if (clearRecovery) setIsPasswordRecovery(false)
+  }, [])
+
   useEffect(() => {
+    if (!isSupabaseConfigured) {
+      return
+    }
+
     let isMounted = true
 
     supabase.auth.getSession().then(({ data }) => {
       if (!isMounted) return
-      setUser(data.session?.user ?? null)
+      const nextUser = data.session?.user ?? null
+      prevUserIdRef.current = nextUser?.id ?? null
+      setUser(nextUser)
       setIsAuthLoading(false)
     })
 
-    const { data: listener } = supabase.auth.onAuthStateChange((_event, session) => {
+    const { data: listener } = supabase.auth.onAuthStateChange((event, session) => {
       if (!isMounted) return
-      
+      if (event === 'PASSWORD_RECOVERY') {
+        setIsPasswordRecovery(true)
+      }
+      const nextUser = session?.user ?? null
+      const nextId = nextUser?.id ?? null
+      const prevId = prevUserIdRef.current
+      prevUserIdRef.current = nextId
+
+      if (prevId && prevId !== nextId) {
+        void flushPendingDeletes()
+        resetUserScopedState(!nextId)
+      }
+
       setUser((prevUser) => {
         // Only trigger a state change if the actual user ID changed (ignores background token refreshes)
-        if (prevUser?.id === session?.user?.id) {
+        if (prevUser?.id === nextId) {
           return prevUser
         }
-        return session?.user ?? null
+        return nextUser
       })
       setIsAuthLoading(false)
     })
@@ -1126,32 +1603,28 @@ function App() {
       isMounted = false
       listener.subscription.unsubscribe()
     }
-  }, [])
+  }, [flushPendingDeletes, resetUserScopedState])
 
   useEffect(() => {
+    if (!user || !isSupabaseConfigured) return
     let isMounted = true
 
-    async function loadBoardData(currentUser: User) {
-      if (columns.length === 0) {
-        setIsBoardLoading(true)
-      }
-      setBoardError('')
+    async function ensureBoard(currentUser: User): Promise<BoardRow> {
+      const existingPromise = boardLoadInFlightRef.current.get(currentUser.id)
+      if (existingPromise) return existingPromise
 
-      const { data: existingBoard, error: boardFetchError } = await supabase
-        .from('boards')
-        .select('id, title')
-        .eq('owner_id', currentUser.id)
-        .order('created_at', { ascending: true })
-        .limit(1)
-        .maybeSingle<BoardRow>()
+      const promise = (async () => {
+        const { data: existingBoard, error: boardFetchError } = await supabase
+          .from('boards')
+          .select('id, title')
+          .eq('owner_id', currentUser.id)
+          .order('created_at', { ascending: true })
+          .limit(1)
+          .maybeSingle<BoardRow>()
 
-      if (boardFetchError) {
-        throw boardFetchError
-      }
+        if (boardFetchError) throw boardFetchError
+        if (existingBoard) return existingBoard
 
-      let activeBoard = existingBoard
-
-      if (!activeBoard) {
         const { data: createdBoard, error: boardCreateError } = await supabase
           .from('boards')
           .insert({
@@ -1161,12 +1634,25 @@ function App() {
           .select('id, title')
           .single<BoardRow>()
 
-        if (boardCreateError) {
-          throw boardCreateError
-        }
+        if (boardCreateError) throw boardCreateError
+        return createdBoard
+      })()
 
-        activeBoard = createdBoard
+      boardLoadInFlightRef.current.set(currentUser.id, promise)
+      try {
+        return await promise
+      } finally {
+        boardLoadInFlightRef.current.delete(currentUser.id)
       }
+    }
+
+    async function loadBoardData(currentUser: User) {
+      if (columnsRef.current.length === 0) {
+        setIsBoardLoading(true)
+      }
+      setBoardError('')
+
+      const activeBoard = await ensureBoard(currentUser)
 
       const [{ data: columnRows, error: columnsError }, { data: cardRows, error: cardsError }, { data: statsData }] =
         await Promise.all([
@@ -1188,31 +1674,26 @@ function App() {
             .maybeSingle(),
         ])
 
-      if (columnsError) {
-        throw columnsError
-      }
-
-      if (cardsError) {
-        throw cardsError
-      }
-
+      if (columnsError) throw columnsError
+      if (cardsError) throw cardsError
       if (!isMounted) return
 
-      if (statsData) {
-        setEarlyCompletionsCount(statsData.early_completions_count || 0)
-      }
+      setEarlyCompletionsCount(
+        typeof statsData?.early_completions_count === 'number'
+          ? statsData.early_completions_count
+          : 0,
+      )
+
+      const visibleCardRows = ((cardRows ?? []) as CardRow[]).filter(
+        (row) => !pendingDeletesRef.current.has(row.id),
+      )
 
       setBoardId(activeBoard.id)
       setColumns(
-        mapBoardRowsToColumns(
-          (columnRows ?? []) as ColumnRow[],
-          (cardRows ?? []) as CardRow[],
-        ),
+        mapBoardRowsToColumns((columnRows ?? []) as ColumnRow[], visibleCardRows),
       )
       setIsBoardLoading(false)
     }
-
-    if (!user) return
 
     loadBoardData(user).catch((error: unknown) => {
       if (!isMounted) return
@@ -1225,39 +1706,40 @@ function App() {
     }
   }, [user])
 
-  useEffect(() => {
-    if (user) return
-
-    setBoardId(null)
-    setColumns(initialColumns)
-    setIsBoardLoading(false)
-  }, [user])
-  
   // Silently refresh data when the user switches back to this tab
   useEffect(() => {
     function handleVisibilityChange() {
-      if (document.visibilityState === 'visible' && user && boardId) {
-        // Trigger a silent re-fetch without throwing up the loading screen
-        supabase
-          .from('columns')
-          .select('id, title, accent, position, wip_limit')
-          .eq('board_id', boardId)
-          .eq('owner_id', user.id)
-          .order('position', { ascending: true })
-          .then(({ data: columnRows }) => {
-            supabase
-              .from('cards')
-              .select('id, column_id, title, description, due, classification, position')
-              .eq('owner_id', user.id)
-              .order('position', { ascending: true })
-              .then(({ data: cardRows }) => {
-                if (columnRows && cardRows) {
-                  setColumns(
-                    mapBoardRowsToColumns(columnRows as ColumnRow[], cardRows as CardRow[])
-                  )
-                }
-              })
-          })
+      if (document.visibilityState === 'visible' && user && boardId && isSupabaseConfigured) {
+        Promise.all([
+          supabase
+            .from('columns')
+            .select('id, title, accent, position, wip_limit')
+            .eq('board_id', boardId)
+            .eq('owner_id', user.id)
+            .order('position', { ascending: true }),
+          supabase
+            .from('cards')
+            .select('id, column_id, title, description, due, classification, position')
+            .eq('owner_id', user.id)
+            .order('position', { ascending: true }),
+          supabase
+            .from('user_stats')
+            .select('early_completions_count')
+            .eq('user_id', user.id)
+            .maybeSingle(),
+        ]).then(([colRes, cardRes, statsRes]) => {
+          if (!colRes.error && !cardRes.error && colRes.data && cardRes.data) {
+            const visibleCardRows = (cardRes.data as CardRow[]).filter(
+              (row) => !pendingDeletesRef.current.has(row.id),
+            )
+            setColumns(
+              mapBoardRowsToColumns(colRes.data as ColumnRow[], visibleCardRows),
+            )
+          }
+          if (!statsRes.error && typeof statsRes.data?.early_completions_count === 'number') {
+            setEarlyCompletionsCount(statsRes.data.early_completions_count)
+          }
+        })
       }
     }
 
@@ -1283,15 +1765,10 @@ function App() {
   }, [boardId])
 
   useEffect(() => {
-    if (isHistoryOpen) {
-      fetchActivityLogs()
-    }
-  }, [isHistoryOpen, fetchActivityLogs])
-
-  useEffect(() => {
+    const pendingDeletes = pendingDeletesRef.current
     return () => {
-      Object.values(deleteTimeoutsRef.current).forEach(clearTimeout)
-      if (moveTimeoutRef.current) clearTimeout(moveTimeoutRef.current)
+      pendingDeletes.forEach((entry) => clearTimeout(entry.timerId))
+      if (toastTimeoutRef.current) clearTimeout(toastTimeoutRef.current)
     }
   }, [])
 
@@ -1379,6 +1856,7 @@ function App() {
 
           if (eventType === 'INSERT') {
             const card = newRow as CardRow
+            if (pendingDeletesRef.current.has(card.id)) return
             setColumns((prev) =>
               prev.map((col) => {
                 if (col.id !== card.column_id) return col
@@ -1394,6 +1872,7 @@ function App() {
             )
           } else if (eventType === 'UPDATE') {
             const card = newRow as CardRow
+            if (pendingDeletesRef.current.has(card.id)) return
             setColumns((prev) => {
               const cleaned = prev.map((col) => {
                 const hasCard = col.cards.some((c) => c.id === card.id)
@@ -1412,12 +1891,9 @@ function App() {
                 const exists = col.cards.some((c) => c.id === card.id)
                 const updatedCard: Card = parseCardMetadata(card)
 
-                let nextCards = []
-                if (exists) {
-                  nextCards = col.cards.map((c) => (c.id === card.id ? updatedCard : c))
-                } else {
-                  nextCards = [...col.cards, updatedCard]
-                }
+                const nextCards = exists
+                  ? col.cards.map((c) => (c.id === card.id ? updatedCard : c))
+                  : [...col.cards, updatedCard]
 
                 return {
                   ...col,
@@ -1489,7 +1965,6 @@ function App() {
       },
     }),
   )
-  const [isShowingStats, setIsShowingStats] = useState(false)
   const totalCards = columns.reduce((sum, column) => sum + column.cards.length, 0)
   const doneCards = columns.reduce(
     (sum, column) =>
@@ -1498,14 +1973,14 @@ function App() {
   )
   
   const overdueCards = columns.reduce((sum, column) => {
+    const today = new Date()
+    today.setHours(0, 0, 0, 0)
     return sum + column.cards.filter(card => {
       if (!card.due) return false
       const isDone = card.progress === 'Done' || card.classification === 'Done'
       if (isDone) return false
-      
-      const dueTime = new Date(card.due + 'T00:00:00').getTime()
-      const today = new Date().setHours(0, 0, 0, 0)
-      return dueTime < today
+      const dueDate = parseLocalDate(card.due)
+      return dueDate !== null && dueDate.getTime() < today.getTime()
     }).length
   }, 0)
 
@@ -1562,24 +2037,24 @@ function App() {
       // First, sort the cards within each individual lane
       filtered = filtered.map((column) => {
         const sortedCards = [...column.cards].sort((a, b) => {
-          if (!a.due && !b.due) return 0
-          if (!a.due) return 1 // Cards without dates sink to the bottom
-          if (!b.due) return -1
-          return new Date(a.due).getTime() - new Date(b.due).getTime()
+          const dateA = parseLocalDate(a.due)
+          const dateB = parseLocalDate(b.due)
+          if (!dateA && !dateB) return 0
+          if (!dateA) return 1
+          if (!dateB) return -1
+          return dateA.getTime() - dateB.getTime()
         })
         return { ...column, cards: sortedCards }
       })
 
       // Second, sort the lanes from left-to-right based on their earliest card
       filtered = [...filtered].sort((colA, colB) => {
-        // Because cards are already sorted, the 0th index is guaranteed to be the earliest
-        const earliestA = colA.cards[0]?.due
-        const earliestB = colB.cards[0]?.due
-        
-        if (!earliestA && !earliestB) return 0
-        if (!earliestA) return 1 // Lanes without dates shift to the far right
-        if (!earliestB) return -1
-        return new Date(earliestA).getTime() - new Date(earliestB).getTime()
+        const dateA = parseLocalDate(colA.cards[0]?.due)
+        const dateB = parseLocalDate(colB.cards[0]?.due)
+        if (!dateA && !dateB) return 0
+        if (!dateA) return 1
+        if (!dateB) return -1
+        return dateA.getTime() - dateB.getTime()
       })
     }
 
@@ -1618,13 +2093,15 @@ function App() {
     setColumns((previousColumns) =>
       previousColumns.map((column) =>
         column.id === columnId
-          ? {
-              ...column,
-              cards: [
-                ...column.cards,
-                parseCardMetadata(createdCard),
-              ],
-            }
+          ? column.cards.some((c) => c.id === createdCard.id)
+            ? column
+            : {
+                ...column,
+                cards: [
+                  ...column.cards,
+                  parseCardMetadata(createdCard),
+                ],
+              }
           : column,
       ),
     )
@@ -1635,7 +2112,11 @@ function App() {
     }))
   }, [user])
 
-  const deleteCard = useCallback(async (columnId: string, cardId: string) => {
+  const deleteCard = useCallback((columnId: string, cardId: string) => {
+    if (!user) return
+    if (pendingDeletesRef.current.has(cardId)) return
+
+    const ownerId = user.id
     const targetColumn = columnsRef.current.find((col) => col.id === columnId)
     const cardIndex = targetColumn?.cards.findIndex((c) => c.id === cardId) ?? -1
     const card = targetColumn?.cards[cardIndex]
@@ -1653,33 +2134,62 @@ function App() {
       ),
     )
 
-    const timeoutId = setTimeout(async () => {
-      const { error } = await supabase.from('cards').delete().eq('id', cardId)
+    const timerId = setTimeout(async () => {
+      pendingDeletesRef.current.delete(cardId)
+      const { error } = await supabase
+        .from('cards')
+        .delete()
+        .eq('id', cardId)
+        .eq('owner_id', ownerId)
       if (error) {
         setBoardError(error.message)
+        setColumns((prev) =>
+          prev.map((col) => {
+            if (col.id !== columnId || col.cards.some((c) => c.id === card.id)) return col
+            const nextCards = [...col.cards]
+            nextCards.splice(Math.min(cardIndex, nextCards.length), 0, card)
+            return { ...col, cards: nextCards }
+          }),
+        )
       }
-      delete deleteTimeoutsRef.current[cardId]
     }, 6000)
 
-    deleteTimeoutsRef.current[cardId] = timeoutId
+    pendingDeletesRef.current.set(cardId, {
+      timerId,
+      card,
+      columnId,
+      position: cardIndex,
+      ownerId,
+    })
 
-    setUndoToast({
+    showToastWithTimeout({
       visible: true,
       message: `Deleted "${card.title}"`,
       actionType: 'delete',
       data: { card, columnId, position: cardIndex },
     })
-  }, [])
+  }, [user, showToastWithTimeout])
 
-  const updateCard = useCallback(async (columnId: string, cardId: string, updates: Partial<Card>) => {
+  const updateCard = useCallback(async (columnId: string, cardId: string, updates: CardUpdateInput) => {
+    if (!user) return
     const targetColumn = columnsRef.current.find((col) => col.id === columnId)
     const currentCard = targetColumn?.cards.find((c) => c.id === cardId)
     if (!currentCard) return
 
     const newTitle = updates.title !== undefined ? updates.title : currentCard.title
     const newClassification = updates.classification !== undefined ? updates.classification : currentCard.classification
-    const newDescription = updates.description !== undefined ? updates.description : currentCard.description
-    const newDue = updates.due !== undefined ? updates.due : currentCard.due
+    const newDescription =
+      updates.description === null
+        ? undefined
+        : updates.description !== undefined
+        ? updates.description
+        : currentCard.description
+    const newDue =
+      updates.due === null
+        ? undefined
+        : updates.due !== undefined
+        ? updates.due
+        : currentCard.due
     const newProgress = updates.progress !== undefined ? updates.progress : (currentCard.progress ?? 'Yet to be started')
 
     const descriptionJson = serializeCardMetadata(newDescription, newDue, newProgress)
@@ -1693,6 +2203,7 @@ function App() {
         due: newDue || null,
       })
       .eq('id', cardId)
+      .eq('owner_id', user.id)
 
     if (error) {
       setBoardError(error.message)
@@ -1703,15 +2214,23 @@ function App() {
     const wasDone = currentCard.progress === 'Done' || currentCard.classification === 'Done'
     const isNowDone = newProgress === 'Done' || newClassification === 'Done'
 
-    if (!wasDone && isNowDone && newDue) {
-      const dueTime = new Date(newDue + 'T00:00:00').getTime()
-      const today = new Date().setHours(0, 0, 0, 0)
+    if (!wasDone && isNowDone && newDue && !countedEarlyIdsRef.current.has(cardId)) {
+      const dueDate = parseLocalDate(newDue)
+      const today = new Date()
+      today.setHours(0, 0, 0, 0)
       
-      if (today <= dueTime) {
-        setEarlyCompletionsCount((prev) => prev + 1)
-        // Call the RPC to increment in the database safely
-        supabase.rpc('increment_early_completions').then(({ error: rpcError }) => {
-          if (rpcError) console.error('Failed to increment early completions:', rpcError)
+      if (dueDate && today.getTime() <= dueDate.getTime()) {
+        countedEarlyIdsRef.current.add(cardId)
+        // Idempotent server-side RPC (deduplicates per card_id across sessions/devices)
+        supabase.rpc('record_early_completion', { p_card_id: cardId }).then(({ data: nextCount, error: rpcError }) => {
+          if (rpcError) {
+            countedEarlyIdsRef.current.delete(cardId)
+            console.error('Failed to record early completion:', rpcError)
+            return
+          }
+          if (typeof nextCount === 'number') {
+            setEarlyCompletionsCount(nextCount)
+          }
         })
       }
     }
@@ -1735,9 +2254,11 @@ function App() {
         }
       })
     )
-  }, [])
+  }, [user])
 
   const updateWipLimit = useCallback(async (columnId: string, wipLimit: number | undefined) => {
+    if (!user) return
+    const prevLimit = columnsRef.current.find((c) => c.id === columnId)?.wipLimit
     setColumns((previousColumns) =>
       previousColumns.map((column) =>
         column.id === columnId ? { ...column, wipLimit } : column,
@@ -1748,11 +2269,17 @@ function App() {
       .from('columns')
       .update({ wip_limit: wipLimit !== undefined ? wipLimit : null })
       .eq('id', columnId)
+      .eq('owner_id', user.id)
 
     if (error) {
+      setColumns((previousColumns) =>
+        previousColumns.map((column) =>
+          column.id === columnId ? { ...column, wipLimit: prevLimit } : column,
+        ),
+      )
       setBoardError(error.message)
     }
-  }, [])
+  }, [user])
 
   const addColumn = useCallback(async (titleInput?: string) => {
     if (!user) {
@@ -1791,17 +2318,21 @@ function App() {
       return
     }
 
-    setColumns((previousColumns) => [
-      ...previousColumns,
-      {
-        id: createdColumn.id,
-        title: createdColumn.title,
-        accent: createdColumn.accent,
-        position: createdColumn.position,
-        wipLimit: createdColumn.wip_limit ?? undefined,
-        cards: [],
-      },
-    ])
+    setColumns((previousColumns) =>
+      previousColumns.some((c) => c.id === createdColumn.id)
+        ? previousColumns
+        : [
+            ...previousColumns,
+            {
+              id: createdColumn.id,
+              title: createdColumn.title,
+              accent: createdColumn.accent,
+              position: createdColumn.position,
+              wipLimit: createdColumn.wip_limit ?? undefined,
+              cards: [],
+            },
+          ],
+    )
 
     setNewColumnTitle('')
     
@@ -1816,6 +2347,8 @@ function App() {
   }, [user, boardId, boardError])
 
   const renameColumn = useCallback(async (columnId: string, title: string) => {
+    if (!user) return
+    const prevTitle = columnsRef.current.find((c) => c.id === columnId)?.title
     setColumns((previousColumns) =>
       previousColumns.map((column) =>
         column.id === columnId ? { ...column, title } : column,
@@ -1826,14 +2359,37 @@ function App() {
       .from('columns')
       .update({ title })
       .eq('id', columnId)
+      .eq('owner_id', user.id)
 
     if (error) {
+      if (prevTitle !== undefined) {
+        setColumns((previousColumns) =>
+          previousColumns.map((column) =>
+            column.id === columnId ? { ...column, title: prevTitle } : column,
+          ),
+        )
+      }
       setBoardError(error.message)
     }
-  }, [])
+  }, [user])
 
   const deleteColumn = useCallback(async (columnId: string) => {
-    const { error } = await supabase.from('columns').delete().eq('id', columnId)
+    if (!user) return
+    const targetCol = columnsRef.current.find((c) => c.id === columnId)
+    if (!targetCol) return
+    const cardNote =
+      targetCol.cards.length > 0
+        ? `This will permanently remove ${targetCol.cards.length} card${targetCol.cards.length === 1 ? '' : 's'} inside it.`
+        : 'This lane is empty.'
+    if (!window.confirm(`Delete "${targetCol.title}"?\n\n${cardNote}`)) {
+      return
+    }
+
+    const { error } = await supabase
+      .from('columns')
+      .delete()
+      .eq('id', columnId)
+      .eq('owner_id', user.id)
 
     if (error) {
       setBoardError(error.message)
@@ -1843,7 +2399,7 @@ function App() {
     setColumns((previousColumns) =>
       previousColumns.filter((column) => column.id !== columnId),
     )
-  }, [])
+  }, [user])
 
   const updateNewCardTitle = useCallback((columnId: string, title: string) => {
     setNewCardTitles((previousTitles) => ({
@@ -1878,6 +2434,7 @@ function App() {
 
   const handleDragEnd = useCallback(async (event: DragEndEvent) => {
     setActiveCard(null)
+    if (!user || sortByDueDate) return
 
     const { active, over } = event
     if (!over) return
@@ -1893,11 +2450,15 @@ function App() {
     if (sourceColumnId === targetColumnId && activeId === overId) return
 
     const prevColumns = columnsRef.current
-    let nextColumns = columnsRef.current
+    const sourceCol = prevColumns.find((column) => column.id === sourceColumnId)
+    const fromIndex = sourceCol?.cards.findIndex((card) => card.id === activeId) ?? -1
+    if (fromIndex === -1) return
+
+    let nextColumns: Column[]
 
     if (sourceColumnId === targetColumnId) {
       nextColumns = normalizeCardPositions(
-        columnsRef.current.map((column) => {
+        prevColumns.map((column) => {
           if (column.id !== sourceColumnId) return column
 
           const oldIndex = column.cards.findIndex((card) => card.id === activeId)
@@ -1916,21 +2477,17 @@ function App() {
         }),
       )
     } else {
-      const sourceColumn = columnsRef.current.find((column) => column.id === sourceColumnId)
-      const targetColumn = columnsRef.current.find((column) => column.id === targetColumnId)
+      const targetColumn = prevColumns.find((column) => column.id === targetColumnId)
+      if (!sourceCol || !targetColumn) return
 
-      if (!sourceColumn || !targetColumn) return
-
-      const movingCard = sourceColumn.cards.find((card) => card.id === activeId)
-      if (!movingCard) return
-
+      const movingCard = sourceCol.cards[fromIndex]
       const isOverCard = over.data.current?.columnId !== undefined
       const targetIndex = isOverCard
         ? targetColumn.cards.findIndex((card) => card.id === overId)
         : targetColumn.cards.length
 
       nextColumns = normalizeCardPositions(
-        columnsRef.current.map((column) => {
+        prevColumns.map((column) => {
           if (column.id === sourceColumnId) {
             return {
               ...column,
@@ -1956,74 +2513,117 @@ function App() {
     setColumns(nextColumns)
 
     try {
-      await updateCardPositions(nextColumns)
+      await updateChangedCardPositions(prevColumns, nextColumns, user.id)
 
-      setUndoToast({
+      showToastWithTimeout({
         visible: true,
         message: 'Card moved.',
         actionType: 'move',
-        data: { prevColumns },
+        data: {
+          cardId: activeId,
+          fromColumnId: sourceColumnId,
+          fromIndex,
+          toColumnId: targetColumnId,
+        },
       })
-
-      if (moveTimeoutRef.current) {
-        clearTimeout(moveTimeoutRef.current)
-      }
-      moveTimeoutRef.current = setTimeout(() => {
-        setUndoToast((curr) => (curr?.actionType === 'move' ? null : curr))
-      }, 6000)
-
     } catch (error) {
+      setColumns(prevColumns)
       setBoardError(error instanceof Error ? error.message : 'Unable to save card order.')
     }
-  }, [])
+  }, [user, sortByDueDate, showToastWithTimeout])
 
   const handleUndo = useCallback(async () => {
-    if (!undoToast) return
+    if (!undoToast || undoToast.actionType === 'info') return
 
-    const { actionType, data } = undoToast
+    if (toastTimeoutRef.current) {
+      clearTimeout(toastTimeoutRef.current)
+      toastTimeoutRef.current = null
+    }
 
-    if (actionType === 'delete') {
-      const { card, columnId, position } = data
-      
-      const timeoutId = deleteTimeoutsRef.current[card.id]
-      if (timeoutId) {
-        clearTimeout(timeoutId)
-        delete deleteTimeoutsRef.current[card.id]
+    if (undoToast.actionType === 'delete') {
+      const { card, columnId, position } = undoToast.data
+      const entry = pendingDeletesRef.current.get(card.id)
+      if (!entry) {
+        // Delete already committed — avoid resurrecting a phantom card
+        setUndoToast(null)
+        return
       }
+      clearTimeout(entry.timerId)
+      pendingDeletesRef.current.delete(card.id)
 
       setColumns((previousColumns) =>
         previousColumns.map((col) => {
-          if (col.id !== columnId) return col
+          if (col.id !== columnId || col.cards.some((c) => c.id === card.id)) return col
           const nextCards = [...col.cards]
-          nextCards.splice(position, 0, card)
+          nextCards.splice(Math.min(position, nextCards.length), 0, card)
           return {
             ...col,
             cards: nextCards,
           }
         }),
       )
-    } else if (actionType === 'move') {
-      const { prevColumns } = data
-      
-      if (moveTimeoutRef.current) {
-        clearTimeout(moveTimeoutRef.current)
-        moveTimeoutRef.current = null
+    } else if (undoToast.actionType === 'move' && user) {
+      const { cardId, fromColumnId, fromIndex, toColumnId } = undoToast.data
+      const currentColumns = columnsRef.current
+      const movedCard = currentColumns
+        .find((c) => c.id === toColumnId)
+        ?.cards.find((c) => c.id === cardId)
+      if (!movedCard) {
+        setUndoToast(null)
+        return
       }
 
-      setColumns(prevColumns)
+      const revertedColumns = normalizeCardPositions(
+        currentColumns.map((col) => {
+          if (fromColumnId === toColumnId) {
+            if (col.id !== fromColumnId) return col
+            const without = col.cards.filter((c) => c.id !== cardId)
+            without.splice(Math.min(fromIndex, without.length), 0, movedCard)
+            return { ...col, cards: without }
+          }
+          if (col.id === toColumnId) {
+            return { ...col, cards: col.cards.filter((c) => c.id !== cardId) }
+          }
+          if (col.id === fromColumnId) {
+            const nextCards = [...col.cards]
+            nextCards.splice(Math.min(fromIndex, nextCards.length), 0, movedCard)
+            return { ...col, cards: nextCards }
+          }
+          return col
+        }),
+      )
+
+      setColumns(revertedColumns)
 
       try {
-        await updateCardPositions(prevColumns)
+        await updateChangedCardPositions(currentColumns, revertedColumns, user.id)
       } catch (error) {
+        setColumns(currentColumns)
         setBoardError(error instanceof Error ? error.message : 'Unable to revert card order.')
       }
     }
 
     setUndoToast(null)
-  }, [undoToast])
+  }, [undoToast, user])
 
   async function handleSignOut() {
+    setIsPasswordRecovery(false)
+    await flushPendingDeletes()
     await supabase.auth.signOut()
+  }
+
+  if (!isSupabaseConfigured) {
+    return (
+      <div className="flex min-h-screen items-center justify-center bg-[radial-gradient(circle_at_top,_rgba(14,165,233,0.14),_transparent_30%),linear-gradient(180deg,_#f8fafc_0%,_#eef2ff_100%)] p-6 text-slate-900">
+        <div className="max-w-md rounded-2xl border border-rose-200 bg-white/90 p-6 shadow-xl">
+          <h1 className="text-lg font-bold text-rose-700">Configuration Required</h1>
+          <p className="mt-2 text-sm text-slate-600">
+            Missing <code>VITE_SUPABASE_URL</code> or <code>VITE_SUPABASE_ANON_KEY</code>.
+            Configure your <code>.env.local</code> or hosting environment variables and reload.
+          </p>
+        </div>
+      </div>
+    )
   }
 
   if (isAuthLoading || isBoardLoading) {
@@ -2037,8 +2637,13 @@ function App() {
     )
   }
 
-  if (!user) {
-    return <AuthScreen />
+  if (!user || isPasswordRecovery) {
+    return (
+      <AuthScreen
+        isRecoveryMode={isPasswordRecovery}
+        onRecoveryComplete={() => setIsPasswordRecovery(false)}
+      />
+    )
   }
 
   return (
@@ -2195,7 +2800,10 @@ function App() {
 
                   <button
                     type="button"
-                    onClick={() => setIsHistoryOpen(true)}
+                    onClick={() => {
+                      setIsHistoryOpen(true)
+                      void fetchActivityLogs()
+                    }}
                     className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-slate-200 bg-white text-slate-500 shadow-sm transition hover:bg-slate-50 hover:text-cyan-600 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-400 dark:hover:text-cyan-400"
                     title="Activity History"
                   >
@@ -2311,6 +2919,7 @@ function App() {
                     <KanbanColumn
                       key={column.id}
                       column={column}
+                      dragDisabled={sortByDueDate}
                       newCardTitle={newCardTitles[column.id] ?? ''}
                       newCardClassification={newCardClassifications[column.id] ?? 'Planning'}
                       onAddCard={addCard}
@@ -2486,16 +3095,24 @@ function App() {
           <div className="flex items-center gap-3 rounded-2xl border border-white/40 bg-slate-900/90 px-4 py-3 text-sm font-semibold text-white shadow-2xl backdrop-blur-md dark:border-slate-800/80 dark:bg-slate-950/90">
             <RotateCcw className="h-4 w-4 text-cyan-400" />
             <span>{undoToast.message}</span>
+            {undoToast.actionType !== 'info' && (
+              <button
+                type="button"
+                onClick={handleUndo}
+                className="ml-2 rounded-lg bg-cyan-600 px-3 py-1 text-xs font-bold text-white transition hover:bg-cyan-500 active:scale-95"
+              >
+                Undo
+              </button>
+            )}
             <button
               type="button"
-              onClick={handleUndo}
-              className="ml-2 rounded-lg bg-cyan-600 px-3 py-1 text-xs font-bold text-white transition hover:bg-cyan-500 active:scale-95"
-            >
-              Undo
-            </button>
-            <button
-              type="button"
-              onClick={() => setUndoToast(null)}
+              onClick={() => {
+                if (toastTimeoutRef.current) {
+                  clearTimeout(toastTimeoutRef.current)
+                  toastTimeoutRef.current = null
+                }
+                setUndoToast(null)
+              }}
               className="rounded-full p-1 text-slate-400 hover:text-white transition"
               aria-label="Dismiss toast"
             >

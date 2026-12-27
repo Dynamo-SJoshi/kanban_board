@@ -19,7 +19,6 @@
 }
 
 .dark {
-  /* Richer, deeper background */
   --bg-app: radial-gradient(circle at top, rgba(14, 165, 233, 0.08), transparent 50%), linear-gradient(180deg, #020617 0%, #0f172a 100%);
   --bg-card: #1e293b;
   --bg-column: rgba(30, 41, 59, 0.45);
@@ -30,75 +29,83 @@
   --bg-header: rgba(15, 23, 42, 0.75);
 }
 
-* { box-sizing: border-box; }
-html { scroll-behavior: smooth; }
+@layer base {
+  * {
+    box-sizing: border-box;
+  }
 
-body {
-  margin: 0;
-  min-width: 320px;
-  font-family: "Segoe UI", "Aptos", system-ui, sans-serif;
-  background: var(--bg-app);
-  color: var(--text-main);
-  text-rendering: optimizeLegibility;
-  -webkit-font-smoothing: antialiased;
-  -moz-osx-font-smoothing: grayscale;
-  transition: background-color 0.3s ease, color 0.3s ease;
+  html {
+    scroll-behavior: smooth;
+  }
+
+  body {
+    margin: 0;
+    min-width: 320px;
+    font-family: "Segoe UI", "Aptos", system-ui, sans-serif;
+    background: var(--bg-app);
+    color: var(--text-main);
+    text-rendering: optimizeLegibility;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    transition: background-color 0.3s ease, color 0.3s ease;
+  }
 }
 
-/* =========================================
-   DARK MODE OVERRIDES
-   ========================================= */
-.min-h-screen, .h-screen {
-  background: var(--bg-app) !important;
-  color: var(--text-main) !important;
-}
+/* Layered theme defaults so utility classes like WIP red alerts and
+   Auth success/error message colors are never overridden. */
+@layer components {
+  .min-h-screen,
+  .h-screen {
+    background: var(--bg-app);
+    color: var(--text-main);
+  }
 
-header, .rounded-\[28px\] {
-  background-color: var(--bg-header) !important;
-  border-color: var(--border-primary) !important;
-  color: var(--text-main) !important;
-}
+  header {
+    background-color: var(--bg-header);
+    border-color: var(--border-primary);
+    color: var(--text-main);
+  }
 
-h1, h2, h3, .text-slate-950, .text-slate-900 {
-  color: var(--text-title) !important;
-}
+  .dark .bg-white,
+  .dark .bg-white\/85,
+  .dark .bg-white\/80,
+  .dark .bg-white\/75,
+  .dark .bg-white\/70,
+  .dark .bg-slate-50,
+  .dark .bg-slate-50\/90,
+  .dark .bg-slate-50\/70,
+  .dark .bg-slate-50\/50,
+  .dark .bg-slate-100 {
+    background-color: var(--bg-card);
+  }
 
-p, .text-slate-600, .text-slate-500, .text-slate-400 {
-  color: var(--text-muted) !important;
-}
+  .dark section.shrink-0 {
+    background-color: var(--bg-column);
+  }
 
-/* Catch all translucent background variations so they don't look muddy */
-.dark .bg-white, .dark .bg-white\/85, .dark .bg-white\/80, .dark .bg-white\/75, .dark .bg-white\/70,
-.dark .bg-slate-50, .dark .bg-slate-50\/90, .dark .bg-slate-50\/70, .dark .bg-slate-50\/50, .dark .bg-slate-100 {
-  background-color: var(--bg-card) !important;
-}
+  .dark .border-slate-200,
+  .dark .border-slate-200\/80,
+  .dark .border-slate-200\/40,
+  .dark .border-slate-300,
+  .dark .border-dashed,
+  .dark .border-white\/70 {
+    border-color: var(--border-primary);
+  }
 
-/* Make columns distinctly glassy */
-.dark section.shrink-0 {
-  background-color: var(--bg-column) !important;
-}
-
-/* Crisp unified borders */
-.dark .border-slate-200, .dark .border-slate-200\/80, .dark .border-slate-200\/40, 
-.dark .border-slate-300, .dark .border-dashed, .dark .border-white\/70 {
-  border-color: var(--border-primary) !important;
-}
-
-/* Clean, readable inputs and selects */
-.dark input, .dark select, .dark textarea {
-  background-color: rgba(15, 23, 42, 0.6) !important;
-  color: var(--text-title) !important;
-  border-color: var(--border-primary) !important;
-}
-
-.shadow-lg, .shadow-xl, .shadow-sm {
-  box-shadow: 0 10px 30px -10px rgba(0, 0, 0, 0.3) !important;
+  .dark input,
+  .dark select,
+  .dark textarea {
+    background-color: rgba(15, 23, 42, 0.6);
+    color: var(--text-title);
+    border-color: var(--border-primary);
+  }
 }
 
 ::selection {
   background: rgba(34, 211, 238, 0.25);
   color: #0f172a;
 }
+
 .dark ::selection {
   background: rgba(34, 211, 238, 0.45);
   color: #f8fafc;
@@ -117,32 +124,37 @@ p, .text-slate-600, .text-slate-500, .text-slate-400 {
 ::-webkit-scrollbar-track {
   background: rgba(226, 232, 240, 0.45);
 }
+
 /* Custom Floating Scrollbar */
 .floating-scrollbar::-webkit-scrollbar {
   height: 14px;
 }
+
 .floating-scrollbar::-webkit-scrollbar-track {
-  background: transparent; 
-  margin: 0 20px; /* Keeps the scrollbar from touching the exact edges of the screen */
+  background: transparent;
+  margin: 0 20px;
 }
+
 .floating-scrollbar::-webkit-scrollbar-thumb {
-  background-color: #cbd5e1; /* slate-300 */
+  background-color: #cbd5e1;
   border-radius: 10px;
-  border: 4px solid transparent; /* Creates the "floating" inset effect */
+  border: 4px solid transparent;
   background-clip: padding-box;
 }
+
 .dark .floating-scrollbar::-webkit-scrollbar-thumb {
-  background-color: #475569; /* slate-600 */
+  background-color: #475569;
 }
 
 /* The Proximity Hidden State */
 .scrollbar-hidden::-webkit-scrollbar-thumb {
   background-color: transparent;
 }
+
 .dark .scrollbar-hidden::-webkit-scrollbar-thumb {
   background-color: transparent;
 }
-/* Hide the intersecting corner block */
+
 ::-webkit-scrollbar-corner {
   background: transparent;
 }
