@@ -10,7 +10,7 @@ export default defineConfig({
     tailwindcss(),
     VitePWA({
       registerType: 'autoUpdate',
-      includeAssets: ['favicon.png', 'push-sw.js'],
+      includeAssets: ['favicon.webp', 'icon-512.webp', 'favicon.png', 'push-sw.js'],
       workbox: {
         importScripts: ['push-sw.js'],
       },
@@ -21,13 +21,18 @@ export default defineConfig({
         theme_color: '#0f172a',
         icons: [
           {
-            src: 'favicon.png',
+            src: 'favicon.webp',
             sizes: '192x192',
-            type: 'image/png',
+            type: 'image/webp',
+          },
+          {
+            src: 'icon-512.webp',
+            sizes: '512x512',
+            type: 'image/webp',
           },
           {
             src: 'favicon.png',
-            sizes: '512x512',
+            sizes: '192x192',
             type: 'image/png',
           },
         ],

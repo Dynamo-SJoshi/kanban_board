@@ -43,6 +43,9 @@ import {
   Flame,
   Bell,
   BellRing,
+  Columns3,
+  Gauge,
+  Pencil,
 } from 'lucide-react'
 import type { Provider, User } from '@supabase/supabase-js'
 import { isSupabaseConfigured, supabase } from './lib/supabase'
@@ -271,6 +274,84 @@ function getFriendlyAuthError(error: unknown, context: AuthErrorContext): string
       return 'Your reset link may have expired, or the password did not meet requirements. Please request a new link.'
     case 'oauth':
       return "We couldn't complete sign-in with that provider. Please try again."
+  }
+}
+
+type AppErrorContext =
+  | 'load_board'
+  | 'add_column'
+  | 'rename_column'
+  | 'update_wip'
+  | 'delete_column'
+  | 'add_card'
+  | 'update_card'
+  | 'delete_card'
+  | 'move_card'
+  | 'history'
+  | 'notifications'
+
+function getFriendlyAppError(error: unknown, context: AppErrorContext): string {
+  if (import.meta.env.DEV && error) {
+    console.warn(`[app:${context}]`, error)
+  }
+
+  const rawMessage =
+    error &&
+    typeof error === 'object' &&
+    'message' in error &&
+    typeof (error as { message: unknown }).message === 'string'
+      ? (error as { message: string }).message.toLowerCase()
+      : ''
+
+  const status =
+    error &&
+    typeof error === 'object' &&
+    'status' in error &&
+    typeof (error as { status: unknown }).status === 'number'
+      ? (error as { status: number }).status
+      : undefined
+
+  if (
+    rawMessage.includes('network') ||
+    rawMessage.includes('fetch') ||
+    rawMessage.includes('timeout') ||
+    rawMessage.includes('offline') ||
+    rawMessage.includes('connection')
+  ) {
+    return 'You seem to be offline. Please check your internet connection and try again.'
+  }
+
+  if (status === 429 || rawMessage.includes('rate limit') || rawMessage.includes('too many')) {
+    return 'You are moving a little too fast. Please wait a moment and try again.'
+  }
+
+  if (status === 401 || rawMessage.includes('jwt expired') || rawMessage.includes('not authenticated')) {
+    return 'Your session has expired. Please sign in again to continue.'
+  }
+
+  switch (context) {
+    case 'load_board':
+      return "We couldn't load your board right now. Please try again in a moment."
+    case 'add_column':
+      return "We couldn't create that lane right now. Please try again."
+    case 'rename_column':
+      return "We couldn't rename that lane right now. Your previous name was restored."
+    case 'update_wip':
+      return "We couldn't update that lane limit right now. Your previous limit was restored."
+    case 'delete_column':
+      return "We couldn't delete that lane right now. It has been restored."
+    case 'add_card':
+      return "We couldn't add that card right now. Please try again."
+    case 'update_card':
+      return "We couldn't save your changes to that card right now. Please try again."
+    case 'delete_card':
+      return "We couldn't delete that card right now. It has been restored."
+    case 'move_card':
+      return "We couldn't save the new card order right now. Please try again."
+    case 'history':
+      return "We couldn't load your activity history right now. Please try again."
+    case 'notifications':
+      return "We couldn't turn on notifications right now. Please check your browser settings and try again."
   }
 }
 
@@ -1358,6 +1439,30 @@ function App() {
     | {
         visible: boolean
         message: string
+        actionType: 'delete_column'
+        data: { column: Column; position: number }
+      }
+    | {
+        visible: boolean
+        message: string
+        actionType: 'add_column'
+        data: { columnId: string }
+      }
+    | {
+        visible: boolean
+        message: string
+        actionType: 'rename_column'
+        data: { columnId: string; prevTitle: string }
+      }
+    | {
+        visible: boolean
+        message: string
+        actionType: 'update_wip'
+        data: { columnId: string; prevWipLimit: number | undefined }
+      }
+    | {
+        visible: boolean
+        message: string
         actionType: 'move'
         data: {
           cardId: string
@@ -1381,6 +1486,17 @@ function App() {
       }
     >
   >(new Map())
+  const pendingColumnDeletesRef = useRef<
+    Map<
+      string,
+      {
+        timerId: ReturnType<typeof setTimeout>
+        column: Column
+        position: number
+        ownerId: string
+      }
+    >
+  >(new Map())
   const toastTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const prevUserIdRef = useRef<string | null>(null)
   const boardLoadInFlightRef = useRef<Map<string, Promise<BoardRow>>>(new Map())
@@ -1395,6 +1511,30 @@ function App() {
             message: string
             actionType: 'delete'
             data: { card: Card; columnId: string; position: number }
+          }
+        | {
+            visible: boolean
+            message: string
+            actionType: 'delete_column'
+            data: { column: Column; position: number }
+          }
+        | {
+            visible: boolean
+            message: string
+            actionType: 'add_column'
+            data: { columnId: string }
+          }
+        | {
+            visible: boolean
+            message: string
+            actionType: 'rename_column'
+            data: { columnId: string; prevTitle: string }
+          }
+        | {
+            visible: boolean
+            message: string
+            actionType: 'update_wip'
+            data: { columnId: string; prevWipLimit: number | undefined }
           }
         | {
             visible: boolean
@@ -1422,15 +1562,31 @@ function App() {
   )
 
   const flushPendingDeletes = useCallback(async () => {
-    const entries = Array.from(pendingDeletesRef.current.values())
+    const colEntries = Array.from(pendingColumnDeletesRef.current.values())
+    const deletingColIds = new Set(colEntries.map((e) => e.column.id))
+    pendingColumnDeletesRef.current.clear()
+    colEntries.forEach((e) => clearTimeout(e.timerId))
+
+    const cardEntries = Array.from(pendingDeletesRef.current.values())
     pendingDeletesRef.current.clear()
-    entries.forEach((e) => clearTimeout(e.timerId))
-    if (entries.length === 0) return
-    await Promise.allSettled(
-      entries.map((e) =>
-        supabase.from('cards').delete().eq('id', e.card.id).eq('owner_id', e.ownerId),
-      ),
-    )
+    cardEntries.forEach((e) => clearTimeout(e.timerId))
+
+    if (colEntries.length > 0) {
+      await Promise.allSettled(
+        colEntries.map((e) =>
+          supabase.from('columns').delete().eq('id', e.column.id).eq('owner_id', e.ownerId),
+        ),
+      )
+    }
+
+    const remainingCardEntries = cardEntries.filter((e) => !deletingColIds.has(e.columnId))
+    if (remainingCardEntries.length > 0) {
+      await Promise.allSettled(
+        remainingCardEntries.map((e) =>
+          supabase.from('cards').delete().eq('id', e.card.id).eq('owner_id', e.ownerId),
+        ),
+      )
+    }
   }, [])
 
   // Check if push is already enabled
@@ -1464,7 +1620,7 @@ function App() {
       const vapidPublicKey = import.meta.env.VITE_VAPID_PUBLIC_KEY
       
       if (!vapidPublicKey) {
-        setBoardError('VAPID public key is missing from environment variables.')
+        setBoardError("Notifications aren't available right now. Please try again later.")
         setIsSubscribing(false)
         return
       }
@@ -1491,8 +1647,7 @@ function App() {
         actionType: 'info',
       }, 4500)
     } catch (err: unknown) {
-      console.error('Failed to subscribe:', err)
-      setBoardError(err instanceof Error ? err.message : 'Failed to subscribe to push notifications.')
+      setBoardError(getFriendlyAppError(err, 'notifications'))
     } finally {
       setIsSubscribing(false)
     }
@@ -1684,20 +1839,25 @@ function App() {
           : 0,
       )
 
+      const visibleColumnRows = ((columnRows ?? []) as ColumnRow[]).filter(
+        (row) => !pendingColumnDeletesRef.current.has(row.id),
+      )
       const visibleCardRows = ((cardRows ?? []) as CardRow[]).filter(
-        (row) => !pendingDeletesRef.current.has(row.id),
+        (row) =>
+          !pendingDeletesRef.current.has(row.id) &&
+          !pendingColumnDeletesRef.current.has(row.column_id),
       )
 
       setBoardId(activeBoard.id)
       setColumns(
-        mapBoardRowsToColumns((columnRows ?? []) as ColumnRow[], visibleCardRows),
+        mapBoardRowsToColumns(visibleColumnRows, visibleCardRows),
       )
       setIsBoardLoading(false)
     }
 
     loadBoardData(user).catch((error: unknown) => {
       if (!isMounted) return
-      setBoardError(error instanceof Error ? error.message : 'Unable to load board.')
+      setBoardError(getFriendlyAppError(error, 'load_board'))
       setIsBoardLoading(false)
     })
 
@@ -1729,11 +1889,16 @@ function App() {
             .maybeSingle(),
         ]).then(([colRes, cardRes, statsRes]) => {
           if (!colRes.error && !cardRes.error && colRes.data && cardRes.data) {
+            const visibleColumnRows = (colRes.data as ColumnRow[]).filter(
+              (row) => !pendingColumnDeletesRef.current.has(row.id),
+            )
             const visibleCardRows = (cardRes.data as CardRow[]).filter(
-              (row) => !pendingDeletesRef.current.has(row.id),
+              (row) =>
+                !pendingDeletesRef.current.has(row.id) &&
+                !pendingColumnDeletesRef.current.has(row.column_id),
             )
             setColumns(
-              mapBoardRowsToColumns(colRes.data as ColumnRow[], visibleCardRows),
+              mapBoardRowsToColumns(visibleColumnRows, visibleCardRows),
             )
           }
           if (!statsRes.error && typeof statsRes.data?.early_completions_count === 'number') {
@@ -1757,8 +1922,7 @@ function App() {
       .limit(20)
 
     if (error) {
-      console.error('Error fetching logs:', error)
-      setBoardError(`History Sync Error: ${error.message}. Please verify your database grants and RLS policies on the activity_logs table.`)
+      setBoardError(getFriendlyAppError(error, 'history'))
     } else if (data) {
       setActivityLogs(data as ActivityLog[])
     }
@@ -1766,8 +1930,10 @@ function App() {
 
   useEffect(() => {
     const pendingDeletes = pendingDeletesRef.current
+    const pendingColumnDeletes = pendingColumnDeletesRef.current
     return () => {
       pendingDeletes.forEach((entry) => clearTimeout(entry.timerId))
+      pendingColumnDeletes.forEach((entry) => clearTimeout(entry.timerId))
       if (toastTimeoutRef.current) clearTimeout(toastTimeoutRef.current)
     }
   }, [])
@@ -1806,6 +1972,7 @@ function App() {
 
           if (eventType === 'INSERT') {
             const col = newRow as ColumnRow
+            if (pendingColumnDeletesRef.current.has(col.id)) return
             setColumns((prev) => {
               if (prev.some((c) => c.id === col.id)) return prev
               return [
@@ -1822,6 +1989,7 @@ function App() {
             })
           } else if (eventType === 'UPDATE') {
             const col = newRow as ColumnRow
+            if (pendingColumnDeletesRef.current.has(col.id)) return
             setColumns((prev) => {
               const updated = prev.map((c) => {
                 if (c.id === col.id) {
@@ -1856,7 +2024,12 @@ function App() {
 
           if (eventType === 'INSERT') {
             const card = newRow as CardRow
-            if (pendingDeletesRef.current.has(card.id)) return
+            if (
+              pendingDeletesRef.current.has(card.id) ||
+              pendingColumnDeletesRef.current.has(card.column_id)
+            ) {
+              return
+            }
             setColumns((prev) =>
               prev.map((col) => {
                 if (col.id !== card.column_id) return col
@@ -1872,7 +2045,12 @@ function App() {
             )
           } else if (eventType === 'UPDATE') {
             const card = newRow as CardRow
-            if (pendingDeletesRef.current.has(card.id)) return
+            if (
+              pendingDeletesRef.current.has(card.id) ||
+              pendingColumnDeletesRef.current.has(card.column_id)
+            ) {
+              return
+            }
             setColumns((prev) => {
               const cleaned = prev.map((col) => {
                 const hasCard = col.cards.some((c) => c.id === card.id)
@@ -2086,7 +2264,7 @@ function App() {
       .single<CardRow>()
 
     if (error) {
-      setBoardError(error.message)
+      setBoardError(getFriendlyAppError(error, 'add_card'))
       return
     }
 
@@ -2142,7 +2320,7 @@ function App() {
         .eq('id', cardId)
         .eq('owner_id', ownerId)
       if (error) {
-        setBoardError(error.message)
+        setBoardError(getFriendlyAppError(error, 'delete_card'))
         setColumns((prev) =>
           prev.map((col) => {
             if (col.id !== columnId || col.cards.some((c) => c.id === card.id)) return col
@@ -2206,7 +2384,7 @@ function App() {
       .eq('owner_id', user.id)
 
     if (error) {
-      setBoardError(error.message)
+      setBoardError(getFriendlyAppError(error, 'update_card'))
       return
     }
 
@@ -2256,30 +2434,48 @@ function App() {
     )
   }, [user])
 
-  const updateWipLimit = useCallback(async (columnId: string, wipLimit: number | undefined) => {
-    if (!user) return
-    const prevLimit = columnsRef.current.find((c) => c.id === columnId)?.wipLimit
-    setColumns((previousColumns) =>
-      previousColumns.map((column) =>
-        column.id === columnId ? { ...column, wipLimit } : column,
-      ),
-    )
+  const updateWipLimit = useCallback(
+    async (columnId: string, wipLimit: number | undefined, silentToast = false) => {
+      if (!user) return
+      const targetCol = columnsRef.current.find((c) => c.id === columnId)
+      if (!targetCol) return
+      const prevLimit = targetCol.wipLimit
+      if (prevLimit === wipLimit) return
 
-    const { error } = await supabase
-      .from('columns')
-      .update({ wip_limit: wipLimit !== undefined ? wipLimit : null })
-      .eq('id', columnId)
-      .eq('owner_id', user.id)
-
-    if (error) {
       setColumns((previousColumns) =>
         previousColumns.map((column) =>
-          column.id === columnId ? { ...column, wipLimit: prevLimit } : column,
+          column.id === columnId ? { ...column, wipLimit } : column,
         ),
       )
-      setBoardError(error.message)
-    }
-  }, [user])
+
+      const { error } = await supabase
+        .from('columns')
+        .update({ wip_limit: wipLimit !== undefined ? wipLimit : null })
+        .eq('id', columnId)
+        .eq('owner_id', user.id)
+
+      if (error) {
+        setColumns((previousColumns) =>
+          previousColumns.map((column) =>
+            column.id === columnId ? { ...column, wipLimit: prevLimit } : column,
+          ),
+        )
+        setBoardError(getFriendlyAppError(error, 'update_wip'))
+        return
+      }
+
+      if (!silentToast) {
+        const nextLabel = wipLimit !== undefined && wipLimit > 0 ? String(wipLimit) : 'None'
+        showToastWithTimeout({
+          visible: true,
+          message: `WIP limit set to ${nextLabel}`,
+          actionType: 'update_wip',
+          data: { columnId, prevWipLimit: prevLimit },
+        })
+      }
+    },
+    [user, showToastWithTimeout],
+  )
 
   const addColumn = useCallback(async (titleInput?: string) => {
     if (!user) {
@@ -2298,8 +2494,6 @@ function App() {
     const nextTitle = title || `Untitled lane ${position + 1}`
     const accent = COLUMN_ACCENTS[position % COLUMN_ACCENTS.length]
 
-    console.log('Inserting new column:', { nextTitle, boardId, ownerId: user.id })
-
     const { data: createdColumn, error } = await supabase
       .from('columns')
       .insert({
@@ -2313,8 +2507,7 @@ function App() {
       .single<ColumnRow>()
 
     if (error) {
-      console.error('Database insertion failed for column:', error)
-      setBoardError(`Database Error: ${error.message}`)
+      setBoardError(getFriendlyAppError(error, 'add_column'))
       return
     }
 
@@ -2335,7 +2528,13 @@ function App() {
     )
 
     setNewColumnTitle('')
-    
+    showToastWithTimeout({
+      visible: true,
+      message: `Created lane "${createdColumn.title}"`,
+      actionType: 'add_column',
+      data: { columnId: createdColumn.id },
+    })
+
     setTimeout(() => {
       if (scrollContainerRef.current) {
         scrollContainerRef.current.scrollTo({
@@ -2344,62 +2543,120 @@ function App() {
         })
       }
     }, 100)
-  }, [user, boardId, boardError])
+  }, [user, boardId, boardError, showToastWithTimeout])
 
-  const renameColumn = useCallback(async (columnId: string, title: string) => {
-    if (!user) return
-    const prevTitle = columnsRef.current.find((c) => c.id === columnId)?.title
-    setColumns((previousColumns) =>
-      previousColumns.map((column) =>
-        column.id === columnId ? { ...column, title } : column,
-      ),
-    )
+  const renameColumn = useCallback(
+    async (columnId: string, title: string, silentToast = false) => {
+      if (!user) return
+      const targetCol = columnsRef.current.find((c) => c.id === columnId)
+      if (!targetCol) return
+      const prevTitle = targetCol.title
+      if (prevTitle === title) return
 
-    const { error } = await supabase
-      .from('columns')
-      .update({ title })
-      .eq('id', columnId)
-      .eq('owner_id', user.id)
+      setColumns((previousColumns) =>
+        previousColumns.map((column) =>
+          column.id === columnId ? { ...column, title } : column,
+        ),
+      )
 
-    if (error) {
-      if (prevTitle !== undefined) {
+      const { error } = await supabase
+        .from('columns')
+        .update({ title })
+        .eq('id', columnId)
+        .eq('owner_id', user.id)
+
+      if (error) {
         setColumns((previousColumns) =>
           previousColumns.map((column) =>
             column.id === columnId ? { ...column, title: prevTitle } : column,
           ),
         )
+        setBoardError(getFriendlyAppError(error, 'rename_column'))
+        return
       }
-      setBoardError(error.message)
-    }
-  }, [user])
 
-  const deleteColumn = useCallback(async (columnId: string) => {
+      if (!silentToast) {
+        showToastWithTimeout({
+          visible: true,
+          message: `Renamed lane to "${title}"`,
+          actionType: 'rename_column',
+          data: { columnId, prevTitle },
+        })
+      }
+    },
+    [user, showToastWithTimeout],
+  )
+
+  const deleteColumn = useCallback((columnId: string) => {
     if (!user) return
-    const targetCol = columnsRef.current.find((c) => c.id === columnId)
+    if (pendingColumnDeletesRef.current.has(columnId)) return
+
+    const colIndex = columnsRef.current.findIndex((c) => c.id === columnId)
+    const targetCol = colIndex >= 0 ? columnsRef.current[colIndex] : undefined
     if (!targetCol) return
-    const cardNote =
-      targetCol.cards.length > 0
-        ? `This will permanently remove ${targetCol.cards.length} card${targetCol.cards.length === 1 ? '' : 's'} inside it.`
-        : 'This lane is empty.'
-    if (!window.confirm(`Delete "${targetCol.title}"?\n\n${cardNote}`)) {
-      return
+
+    if (targetCol.cards.length > 0) {
+      const cardNote = `This removes ${targetCol.cards.length} card${targetCol.cards.length === 1 ? '' : 's'} inside it. You will have 6 seconds to undo.`
+      if (!window.confirm(`Delete "${targetCol.title}"?\n\n${cardNote}`)) {
+        return
+      }
     }
 
-    const { error } = await supabase
-      .from('columns')
-      .delete()
-      .eq('id', columnId)
-      .eq('owner_id', user.id)
-
-    if (error) {
-      setBoardError(error.message)
-      return
+    const ownerId = user.id
+    const snapshotCol: Column = {
+      ...targetCol,
+      cards: targetCol.cards.map((c) => ({ ...c })),
     }
 
     setColumns((previousColumns) =>
       previousColumns.filter((column) => column.id !== columnId),
     )
-  }, [user])
+
+    const timerId = setTimeout(async () => {
+      pendingColumnDeletesRef.current.delete(columnId)
+      // Cancel stray child card timers only once the column delete commits
+      for (const [pendingCardId, pendingCard] of pendingDeletesRef.current.entries()) {
+        if (pendingCard.columnId === columnId) {
+          clearTimeout(pendingCard.timerId)
+          pendingDeletesRef.current.delete(pendingCardId)
+        }
+      }
+
+      const { error } = await supabase
+        .from('columns')
+        .delete()
+        .eq('id', columnId)
+        .eq('owner_id', ownerId)
+
+      if (error) {
+        setBoardError(getFriendlyAppError(error, 'delete_column'))
+        setColumns((previousColumns) => {
+          if (previousColumns.some((c) => c.id === snapshotCol.id)) return previousColumns
+          const next = [...previousColumns]
+          next.splice(Math.min(colIndex, next.length), 0, snapshotCol)
+          return next
+        })
+      }
+    }, 6000)
+
+    pendingColumnDeletesRef.current.set(columnId, {
+      timerId,
+      column: snapshotCol,
+      position: colIndex,
+      ownerId,
+    })
+
+    const countSuffix =
+      snapshotCol.cards.length > 0
+        ? ` (${snapshotCol.cards.length} ${snapshotCol.cards.length === 1 ? 'card' : 'cards'})`
+        : ''
+    showToastWithTimeout({
+      visible: true,
+      message: `Deleted lane "${snapshotCol.title}"${countSuffix}`,
+      actionType: 'delete_column',
+      data: { column: snapshotCol, position: colIndex },
+    })
+  }, [user, showToastWithTimeout])
 
   const updateNewCardTitle = useCallback((columnId: string, title: string) => {
     setNewCardTitles((previousTitles) => ({
@@ -2528,7 +2785,7 @@ function App() {
       })
     } catch (error) {
       setColumns(prevColumns)
-      setBoardError(error instanceof Error ? error.message : 'Unable to save card order.')
+      setBoardError(getFriendlyAppError(error, 'move_card'))
     }
   }, [user, sortByDueDate, showToastWithTimeout])
 
@@ -2562,6 +2819,37 @@ function App() {
           }
         }),
       )
+    } else if (undoToast.actionType === 'delete_column') {
+      const { column, position } = undoToast.data
+      const entry = pendingColumnDeletesRef.current.get(column.id)
+      if (!entry) {
+        setUndoToast(null)
+        return
+      }
+      clearTimeout(entry.timerId)
+      pendingColumnDeletesRef.current.delete(column.id)
+
+      setColumns((previousColumns) => {
+        if (previousColumns.some((c) => c.id === column.id)) return previousColumns
+        const next = [...previousColumns]
+        next.splice(Math.min(position, next.length), 0, column)
+        return next
+      })
+    } else if (undoToast.actionType === 'add_column' && user) {
+      const { columnId } = undoToast.data
+      setColumns((previousColumns) => previousColumns.filter((c) => c.id !== columnId))
+      const { error } = await supabase
+        .from('columns')
+        .delete()
+        .eq('id', columnId)
+        .eq('owner_id', user.id)
+      if (error) {
+        setBoardError(getFriendlyAppError(error, 'delete_column'))
+      }
+    } else if (undoToast.actionType === 'rename_column') {
+      await renameColumn(undoToast.data.columnId, undoToast.data.prevTitle, true)
+    } else if (undoToast.actionType === 'update_wip') {
+      await updateWipLimit(undoToast.data.columnId, undoToast.data.prevWipLimit, true)
     } else if (undoToast.actionType === 'move' && user) {
       const { cardId, fromColumnId, fromIndex, toColumnId } = undoToast.data
       const currentColumns = columnsRef.current
@@ -2599,12 +2887,12 @@ function App() {
         await updateChangedCardPositions(currentColumns, revertedColumns, user.id)
       } catch (error) {
         setColumns(currentColumns)
-        setBoardError(error instanceof Error ? error.message : 'Unable to revert card order.')
+        setBoardError(getFriendlyAppError(error, 'move_card'))
       }
     }
 
     setUndoToast(null)
-  }, [undoToast, user])
+  }, [undoToast, user, renameColumn, updateWipLimit])
 
   async function handleSignOut() {
     setIsPasswordRecovery(false)
@@ -2616,10 +2904,9 @@ function App() {
     return (
       <div className="flex min-h-screen items-center justify-center bg-[radial-gradient(circle_at_top,_rgba(14,165,233,0.14),_transparent_30%),linear-gradient(180deg,_#f8fafc_0%,_#eef2ff_100%)] p-6 text-slate-900">
         <div className="max-w-md rounded-2xl border border-rose-200 bg-white/90 p-6 shadow-xl">
-          <h1 className="text-lg font-bold text-rose-700">Configuration Required</h1>
+          <h1 className="text-lg font-bold text-rose-700">Setup Incomplete</h1>
           <p className="mt-2 text-sm text-slate-600">
-            Missing <code>VITE_SUPABASE_URL</code> or <code>VITE_SUPABASE_ANON_KEY</code>.
-            Configure your <code>.env.local</code> or hosting environment variables and reload.
+            This app isn&apos;t fully set up yet. Please try again later or contact support.
           </p>
         </div>
       </div>
@@ -2885,10 +3172,7 @@ function App() {
 
         {boardError ? (
           <div className="mt-4 flex items-center justify-between gap-3 rounded-2xl bg-rose-50 border border-rose-100 px-4 py-3 text-sm font-medium text-rose-700 shadow-sm">
-            <div className="flex items-center gap-2">
-              <span className="font-semibold">Error:</span>
-              <span>{boardError}</span>
-            </div>
+            <span>{boardError}</span>
             <button
               type="button"
               onClick={() => setBoardError('')}
@@ -3045,7 +3329,8 @@ function App() {
               
               let actionIcon = <Activity className="h-4 w-4 text-slate-500" />
               let actionColor = 'bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-300'
-              let actionText = ''
+              let actionText = log.action
+              let extraDetails = ''
 
               if (log.action === 'created') {
                 actionIcon = <Plus className="h-3.5 w-3.5" />
@@ -3054,11 +3339,39 @@ function App() {
               } else if (log.action === 'moved') {
                 actionIcon = <ArrowRight className="h-3.5 w-3.5" />
                 actionColor = 'bg-cyan-50 text-cyan-700 dark:bg-cyan-950/30 dark:text-cyan-400'
-                actionText = `moved card`
+                actionText = 'moved card'
               } else if (log.action === 'deleted') {
                 actionIcon = <Trash2 className="h-3.5 w-3.5" />
                 actionColor = 'bg-rose-50 text-rose-700 dark:bg-rose-950/30 dark:text-rose-400'
                 actionText = 'deleted card'
+              } else if (log.action === 'column_created') {
+                actionIcon = <Columns3 className="h-3.5 w-3.5" />
+                actionColor = 'bg-emerald-50 text-emerald-700 dark:bg-emerald-950/30 dark:text-emerald-400'
+                actionText = 'created lane'
+              } else if (log.action === 'column_renamed') {
+                actionIcon = <Pencil className="h-3.5 w-3.5" />
+                actionColor = 'bg-cyan-50 text-cyan-700 dark:bg-cyan-950/30 dark:text-cyan-400'
+                actionText = 'renamed lane'
+                const fromTitle = typeof log.details?.from_title === 'string' ? log.details.from_title : undefined
+                const toTitle = typeof log.details?.to_title === 'string' ? log.details.to_title : undefined
+                if (fromTitle && toTitle) {
+                  extraDetails = ` from "${fromTitle}" to "${toTitle}"`
+                }
+              } else if (log.action === 'column_wip_updated') {
+                actionIcon = <Gauge className="h-3.5 w-3.5" />
+                actionColor = 'bg-amber-50 text-amber-700 dark:bg-amber-950/30 dark:text-amber-400'
+                actionText = 'updated WIP limit'
+                const fromWip = typeof log.details?.from_wip === 'number' && log.details.from_wip > 0 ? String(log.details.from_wip) : 'None'
+                const toWip = typeof log.details?.to_wip === 'number' && log.details.to_wip > 0 ? String(log.details.to_wip) : 'None'
+                extraDetails = ` (${fromWip} → ${toWip})`
+              } else if (log.action === 'column_deleted') {
+                actionIcon = <Trash2 className="h-3.5 w-3.5" />
+                actionColor = 'bg-rose-50 text-rose-700 dark:bg-rose-950/30 dark:text-rose-400'
+                actionText = 'deleted lane'
+                const cardCount = typeof log.details?.card_count === 'number' ? log.details.card_count : undefined
+                if (cardCount !== undefined && cardCount > 0) {
+                  extraDetails = ` (${cardCount} ${cardCount === 1 ? 'card' : 'cards'})`
+                }
               }
 
               return (
@@ -3077,6 +3390,7 @@ function App() {
                           {' '}from <span className="italic font-medium">{log.details.from_column}</span> to <span className="italic font-medium">{log.details.to_column}</span>
                         </span>
                       )}
+                      {extraDetails}
                     </p>
                     <p className="text-[10px] text-slate-400 mt-1">
                       {dateString} at {timeString}

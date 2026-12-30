@@ -137,12 +137,12 @@ export default async () => {
           ? JSON.stringify({
               title: "Northstar Board",
               body: `Your goals are calling! You have ${userTasksCount} task${userTasksCount > 1 ? "s" : ""} due today or overdue. Check your board to keep the momentum going!`,
-              icon: "/favicon.png",
+              icon: "/favicon.webp",
             })
           : JSON.stringify({
               title: "Northstar Board",
               body: "All caught up! Did you forget to add any new tasks to your board?",
-              icon: "/favicon.png",
+              icon: "/favicon.webp",
             });
 
       try {

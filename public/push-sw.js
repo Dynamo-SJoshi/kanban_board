@@ -2,7 +2,7 @@
 self.addEventListener('push', (event) => {
   if (!event.data) return
 
-  let payload = { title: 'Northstar Board', body: 'You have updates on your board.', icon: '/favicon.png' }
+  let payload = { title: 'Northstar Board', body: 'You have updates on your board.', icon: '/favicon.webp' }
   try {
     const parsed = event.data.json()
     if (parsed && typeof parsed === 'object') {
