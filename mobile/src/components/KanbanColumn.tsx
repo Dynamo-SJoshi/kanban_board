@@ -11,6 +11,7 @@ type KanbanColumnProps = {
   theme: ThemeColors
   newCardTitle: string
   newCardClassification: Classification
+  localDueTimes?: Record<string, string>
   onAddCard: (columnId: string) => Promise<boolean>
   onDeleteCard: (columnId: string, cardId: string) => void
   onUpdateCard: (columnId: string, cardId: string, updates: CardUpdateInput) => void
@@ -30,6 +31,7 @@ export const KanbanColumn = memo(function KanbanColumn({
   theme,
   newCardTitle,
   newCardClassification,
+  localDueTimes,
   onAddCard,
   onDeleteCard,
   onUpdateCard,
@@ -128,20 +130,31 @@ export const KanbanColumn = memo(function KanbanColumn({
 
   const showComposer = column.cards.length === 0 || isAddingCard
 
+  // Solid opaque surfaces prevent Android elevation bleed inside columns.
+  const columnBg = isWipExceeded
+    ? theme.isDark
+      ? '#1d141c'
+      : '#fff5f6'
+    : theme.isDark
+    ? '#162032'
+    : '#f8fafc'
+
   return (
     <View
       style={[
         styles.column,
         {
           width,
-          backgroundColor: isWipExceeded
+          backgroundColor: columnBg,
+          borderColor: isWipExceeded
             ? theme.isDark
-              ? 'rgba(136, 19, 55, 0.14)'
-              : 'rgba(255, 241, 242, 0.72)'
-            : theme.columnBg,
-          borderColor: isWipExceeded ? theme.danger : theme.columnBorder,
-          shadowColor: isWipExceeded ? theme.danger : '#0f172a',
-          shadowOpacity: isWipExceeded ? 0.25 : theme.isDark ? 0.3 : 0.08,
+              ? '#dc2626'
+              : '#ef4444'
+            : theme.columnBorder,
+          borderWidth: isWipExceeded ? 1.5 : 1,
+          shadowColor: '#0f172a',
+          shadowOpacity: theme.isDark ? 0.22 : 0.06,
+          elevation: 1,
         },
       ]}
     >
@@ -151,7 +164,12 @@ export const KanbanColumn = memo(function KanbanColumn({
           styles.headerCard,
           {
             backgroundColor: theme.columnHeaderBg,
-            borderColor: isWipExceeded ? theme.danger : theme.columnHeaderBorder,
+            borderColor: isWipExceeded
+              ? theme.isDark
+                ? '#dc2626'
+                : '#ef4444'
+              : theme.columnHeaderBorder,
+            borderWidth: isWipExceeded ? 1.5 : 1,
           },
         ]}
       >
@@ -270,6 +288,7 @@ export const KanbanColumn = memo(function KanbanColumn({
             card={card}
             columnId={column.id}
             theme={theme}
+            localDueTime={localDueTimes?.[card.id]}
             onDeleteCard={onDeleteCard}
             onUpdateCard={onUpdateCard}
             onOpenDuePicker={onOpenDuePicker}
@@ -378,19 +397,20 @@ export const KanbanColumn = memo(function KanbanColumn({
 
 const styles = StyleSheet.create({
   column: {
-    borderRadius: 28,
-    borderWidth: 2,
+    borderRadius: 24,
+    borderWidth: 1,
     padding: 12,
-    shadowOffset: { width: 0, height: 10 },
-    shadowRadius: 20,
-    elevation: 4,
+    overflow: 'hidden',
+    shadowOffset: { width: 0, height: 4 },
+    shadowRadius: 12,
+    elevation: 1,
   },
   headerCard: {
-    borderRadius: 22,
-    borderWidth: 2,
+    borderRadius: 18,
+    borderWidth: 1,
     paddingHorizontal: 14,
     paddingVertical: 12,
-    marginBottom: 14,
+    marginBottom: 12,
   },
   headerRow: {
     flexDirection: 'row',

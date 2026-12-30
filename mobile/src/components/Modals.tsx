@@ -20,14 +20,20 @@ import {
   Bell,
   CalendarDays,
   Check,
+  Clock,
+  Columns3,
+  Gauge,
   History,
   LogOut,
   Moon,
+  Pencil,
   Plus,
+  Shield,
   Sun,
   Trash2,
   X,
 } from 'lucide-react-native'
+import { formatTime12h, isValidTimeHHMM } from '../lib/focusGuardRules'
 import {
   CLASSIFICATION_OPTIONS,
   PROGRESS_OPTIONS,
@@ -175,40 +181,67 @@ export function ProgressPickerModal({
   )
 }
 
+const QUICK_TIME_PRESETS: { label: string; value: string }[] = [
+  { label: 'No time', value: '' },
+  { label: '2:00 PM', value: '14:00' },
+  { label: '4:00 PM', value: '16:00' },
+  { label: '6:00 PM', value: '18:00' },
+  { label: '9:00 PM', value: '21:00' },
+  { label: '11:00 PM', value: '23:00' },
+]
+
 export function DueDateModal({
   visible,
   theme,
   currentDue,
+  dueTime,
   onSave,
   onClose,
 }: {
   visible: boolean
   theme: ThemeColors
   currentDue?: string
-  onSave: (due: string | null) => void
+  dueTime?: string
+  onSave: (due: string | null, dueTime?: string | null) => void
   onClose: () => void
 }) {
   const [dateInput, setDateInput] = useState(currentDue ?? '')
+  const [timeInput, setTimeInput] = useState(dueTime ?? '')
   const [inputError, setInputError] = useState('')
+  const [timeError, setTimeError] = useState('')
 
   useEffect(() => {
     if (visible) {
       setDateInput(currentDue ?? '')
+      setTimeInput(dueTime ?? '')
       setInputError('')
+      setTimeError('')
     }
-  }, [visible, currentDue])
+  }, [visible, currentDue, dueTime])
+
+  function getValidatedTimeOrUndefined(): string | null | undefined {
+    const trimmed = timeInput.trim()
+    if (!trimmed) return null
+    if (!isValidTimeHHMM(trimmed)) return undefined
+    return trimmed
+  }
 
   function applyOffset(days: number) {
     const d = getTodayMidnight()
     d.setDate(d.getDate() + days)
-    onSave(formatLocalISODate(d))
+    const validatedTime = getValidatedTimeOrUndefined()
+    if (validatedTime === undefined) {
+      setTimeError('Use a valid 24h time in HH:MM format (e.g. 16:00).')
+      return
+    }
+    onSave(formatLocalISODate(d), validatedTime)
     onClose()
   }
 
   function handleSaveCustom() {
     const trimmed = dateInput.trim()
     if (!trimmed) {
-      onSave(null)
+      onSave(null, null)
       onClose()
       return
     }
@@ -216,9 +249,17 @@ export function DueDateModal({
       setInputError('Use a valid date in YYYY-MM-DD format (e.g. 2026-12-31).')
       return
     }
-    onSave(trimmed)
+    const trimmedTime = timeInput.trim()
+    if (trimmedTime && !isValidTimeHHMM(trimmedTime)) {
+      setTimeError('Use a valid 24h time in HH:MM format (e.g. 16:00).')
+      return
+    }
+    onSave(trimmed, trimmedTime || null)
     onClose()
   }
+
+  const trimmedTimePreview = timeInput.trim()
+  const hasValidTimePreview = Boolean(trimmedTimePreview && isValidTimeHHMM(trimmedTimePreview))
 
   return (
     <Modal visible={visible} transparent animationType="fade" onRequestClose={onClose}>
@@ -292,10 +333,93 @@ export function DueDateModal({
             <Text style={[styles.inlineError, { color: theme.dangerText }]}>{inputError}</Text>
           ) : null}
 
+          <View style={styles.timeSectionHeader}>
+            <Clock size={12} color={theme.textMuted} />
+            <Text style={[styles.fieldLabel, styles.timeSectionLabel, { color: theme.textMuted }]}>
+              Completion time (saved on this phone for Focus Guard)
+            </Text>
+          </View>
+          <View style={styles.timeInputRow}>
+            <TextInput
+              value={timeInput}
+              onChangeText={(text) => {
+                setTimeInput(text)
+                if (timeError) setTimeError('')
+              }}
+              placeholder="HH:MM (24h, e.g. 16:00)"
+              placeholderTextColor={theme.textSubtle}
+              keyboardType={Platform.select({
+                ios: 'numbers-and-punctuation',
+                default: 'default',
+              })}
+              autoCapitalize="none"
+              autoCorrect={false}
+              maxLength={5}
+              style={[
+                styles.modalInput,
+                styles.timeInputField,
+                {
+                  backgroundColor: theme.surface,
+                  borderColor: timeError ? theme.danger : theme.surfaceBorder,
+                  color: theme.textTitle,
+                },
+              ]}
+            />
+            {hasValidTimePreview ? (
+              <View
+                style={[
+                  styles.timePreviewPill,
+                  {
+                    backgroundColor: theme.accentSoft,
+                    borderColor: theme.accent,
+                  },
+                ]}
+              >
+                <Text style={[styles.timePreviewText, { color: theme.accentText }]}>
+                  {formatTime12h(trimmedTimePreview)}
+                </Text>
+              </View>
+            ) : null}
+          </View>
+          {timeError ? (
+            <Text style={[styles.inlineError, { color: theme.dangerText }]}>{timeError}</Text>
+          ) : null}
+
+          <View style={styles.quickDatesRow}>
+            {QUICK_TIME_PRESETS.map((preset) => {
+              const active = trimmedTimePreview === preset.value
+              return (
+                <Pressable
+                  key={preset.label}
+                  onPress={() => {
+                    setTimeInput(preset.value)
+                    if (timeError) setTimeError('')
+                  }}
+                  style={[
+                    styles.quickChip,
+                    {
+                      backgroundColor: active ? theme.accentSoft : theme.surface,
+                      borderColor: active ? theme.accent : theme.surfaceBorder,
+                    },
+                  ]}
+                >
+                  <Text
+                    style={[
+                      styles.quickChipText,
+                      { color: active ? theme.accentText : theme.textMain },
+                    ]}
+                  >
+                    {preset.label}
+                  </Text>
+                </Pressable>
+              )
+            })}
+          </View>
+
           <View style={styles.modalActions}>
             <Pressable
               onPress={() => {
-                onSave(null)
+                onSave(null, null)
                 onClose()
               }}
               style={[styles.secondaryModalBtn, { borderColor: theme.surfaceBorder }]}
@@ -574,15 +698,19 @@ export function HistoryDrawerModal({
   visible,
   theme,
   logs,
+  pendingLogs = [],
   isLoading,
   onClose,
 }: {
   visible: boolean
   theme: ThemeColors
   logs: ActivityLog[]
+  pendingLogs?: ActivityLog[]
   isLoading: boolean
   onClose: () => void
 }) {
+  const combinedLogs = [...pendingLogs, ...logs]
+
   return (
     <Modal visible={visible} transparent animationType="slide" onRequestClose={onClose}>
       <View style={styles.drawerOverlay}>
@@ -612,12 +740,12 @@ export function HistoryDrawerModal({
             </Pressable>
           </View>
 
-          {isLoading ? (
+          {isLoading && combinedLogs.length === 0 ? (
             <View style={styles.drawerEmpty}>
               <ActivityIndicator size="small" color={theme.accent} />
               <Text style={[styles.emptyText, { color: theme.textMuted }]}>Loading activity...</Text>
             </View>
-          ) : logs.length === 0 ? (
+          ) : combinedLogs.length === 0 ? (
             <View style={styles.drawerEmpty}>
               <Activity size={30} color={theme.textSubtle} />
               <Text style={[styles.emptyText, { color: theme.textMuted }]}>
@@ -629,7 +757,8 @@ export function HistoryDrawerModal({
               showsVerticalScrollIndicator={false}
               contentContainerStyle={styles.drawerList}
             >
-              {logs.map((log) => {
+              {combinedLogs.map((log) => {
+                const isPending = log.id.startsWith('pending-')
                 const date = new Date(log.created_at)
                 const validDate = !Number.isNaN(date.getTime())
                 const timeString = validDate
@@ -643,6 +772,36 @@ export function HistoryDrawerModal({
                 let fg = theme.textMuted
                 let actionText = log.action
                 let icon = <Activity size={14} color={fg} />
+                let suffix = ''
+
+                const fromCol =
+                  typeof log.details?.from_column === 'string'
+                    ? log.details.from_column
+                    : undefined
+                const toCol =
+                  typeof log.details?.to_column === 'string'
+                    ? log.details.to_column
+                    : undefined
+                const fromTitle =
+                  typeof log.details?.from_title === 'string'
+                    ? log.details.from_title
+                    : undefined
+                const toTitle =
+                  typeof log.details?.to_title === 'string'
+                    ? log.details.to_title
+                    : undefined
+                const cardCount =
+                  typeof log.details?.card_count === 'number'
+                    ? log.details.card_count
+                    : undefined
+                const fromWip =
+                  typeof log.details?.from_wip === 'number' && log.details.from_wip > 0
+                    ? String(log.details.from_wip)
+                    : 'None'
+                const toWip =
+                  typeof log.details?.to_wip === 'number' && log.details.to_wip > 0
+                    ? String(log.details.to_wip)
+                    : 'None'
 
                 if (log.action === 'created') {
                   bg = theme.successSoft
@@ -659,24 +818,59 @@ export function HistoryDrawerModal({
                   fg = theme.dangerText
                   actionText = 'deleted card'
                   icon = <Trash2 size={14} color={fg} />
+                } else if (log.action === 'column_created') {
+                  bg = theme.successSoft
+                  fg = theme.successText
+                  actionText = 'created lane'
+                  icon = <Columns3 size={14} color={fg} />
+                } else if (log.action === 'column_renamed') {
+                  bg = theme.accentSoft
+                  fg = theme.accentText
+                  actionText = 'renamed lane'
+                  icon = <Pencil size={14} color={fg} />
+                  if (fromTitle && toTitle) {
+                    suffix = ` from "${fromTitle}" to "${toTitle}"`
+                  }
+                } else if (log.action === 'column_wip_updated') {
+                  bg = theme.warningSoft
+                  fg = theme.warningText
+                  actionText = 'updated WIP limit'
+                  icon = <Gauge size={14} color={fg} />
+                  suffix = ` (${fromWip} → ${toWip})`
+                } else if (log.action === 'column_deleted') {
+                  bg = theme.dangerSoft
+                  fg = theme.dangerText
+                  actionText = 'deleted lane'
+                  icon = <Trash2 size={14} color={fg} />
+                  if (cardCount !== undefined && cardCount > 0) {
+                    suffix = ` (${cardCount} ${cardCount === 1 ? 'card' : 'cards'})`
+                  }
                 }
-
-                const fromCol =
-                  typeof log.details?.from_column === 'string'
-                    ? log.details.from_column
-                    : undefined
-                const toCol =
-                  typeof log.details?.to_column === 'string'
-                    ? log.details.to_column
-                    : undefined
 
                 return (
                   <View key={log.id} style={styles.logItem}>
                     <View style={[styles.logIcon, { backgroundColor: bg }]}>{icon}</View>
                     <View style={styles.flexOne}>
-                      <Text numberOfLines={1} style={[styles.logTitle, { color: theme.textTitle }]}>
-                        {log.card_title}
-                      </Text>
+                      <View style={styles.logTitleRow}>
+                        <Text
+                          numberOfLines={1}
+                          style={[styles.logTitle, styles.flexOne, { color: theme.textTitle }]}
+                        >
+                          {log.card_title}
+                        </Text>
+                        {isPending ? (
+                          <View
+                            style={[
+                              styles.pendingBadge,
+                              { backgroundColor: theme.warningSoft, borderColor: theme.warningBorder },
+                            ]}
+                          >
+                            <Text style={[styles.pendingBadgeText, { color: theme.warningText }]}>
+                              Pending
+                            </Text>
+                          </View>
+                        ) : null}
+                      </View>
                       <Text style={[styles.logSubtitle, { color: theme.textMuted }]}>
                         <Text style={{ fontWeight: '700', color: theme.textMain }}>
                           {actionText}
@@ -688,6 +882,8 @@ export function HistoryDrawerModal({
                             {' to '}
                             <Text style={{ fontStyle: 'italic' }}>{toCol}</Text>
                           </>
+                        ) : suffix ? (
+                          suffix
                         ) : null}
                       </Text>
                       {dateString ? (
@@ -713,6 +909,9 @@ export function UserMenuModal({
   email,
   isDarkMode,
   isPushEnabled,
+  focusGuardBadge,
+  focusGuardActive = false,
+  onOpenFocusGuard,
   onToggleTheme,
   onSendTestNotification,
   onSignOut,
@@ -723,6 +922,9 @@ export function UserMenuModal({
   email?: string
   isDarkMode: boolean
   isPushEnabled: boolean
+  focusGuardBadge?: string
+  focusGuardActive?: boolean
+  onOpenFocusGuard?: () => void
   onToggleTheme: () => void
   onSendTestNotification: () => void
   onSignOut: () => void
@@ -758,6 +960,46 @@ export function UserMenuModal({
               </Text>
             </View>
           </View>
+
+          {onOpenFocusGuard ? (
+            <Pressable
+              onPress={() => {
+                onClose()
+                onOpenFocusGuard()
+              }}
+              style={styles.menuItemSpace}
+            >
+              <View style={styles.inlineTitle}>
+                <Shield size={16} color={focusGuardActive ? theme.accent : theme.textMuted} />
+                <Text
+                  style={[
+                    styles.menuItemText,
+                    { color: focusGuardActive ? theme.accentText : theme.textMain },
+                  ]}
+                >
+                  Focus Guard
+                </Text>
+              </View>
+              <View
+                style={[
+                  styles.menuBadgePill,
+                  {
+                    backgroundColor: focusGuardActive ? theme.accentSoft : theme.surfaceMuted,
+                    borderColor: focusGuardActive ? theme.accent : theme.surfaceBorder,
+                  },
+                ]}
+              >
+                <Text
+                  style={[
+                    styles.menuBadgeText,
+                    { color: focusGuardActive ? theme.accentText : theme.textMuted },
+                  ]}
+                >
+                  {focusGuardBadge ?? 'Off'}
+                </Text>
+              </View>
+            </Pressable>
+          ) : null}
 
           <Pressable
             onPress={() => {
@@ -1019,6 +1261,23 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
     marginTop: 2,
   },
+  logTitleRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+  },
+  pendingBadge: {
+    borderRadius: 999,
+    borderWidth: 1,
+    paddingHorizontal: 6,
+    paddingVertical: 1,
+  },
+  pendingBadgeText: {
+    fontSize: 9,
+    fontWeight: '700',
+    textTransform: 'uppercase',
+    letterSpacing: 0.5,
+  },
   logTitle: {
     fontSize: 14,
     fontWeight: '700',
@@ -1089,8 +1348,61 @@ const styles = StyleSheet.create({
     paddingVertical: 11,
     borderRadius: 12,
   },
+  menuItemSpace: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 10,
+    paddingHorizontal: 12,
+    paddingVertical: 11,
+    borderRadius: 12,
+  },
+  menuBadgePill: {
+    borderRadius: 999,
+    borderWidth: 1,
+    paddingHorizontal: 8,
+    paddingVertical: 2,
+  },
+  menuBadgeText: {
+    fontSize: 10,
+    fontWeight: '700',
+  },
   menuItemText: {
     fontSize: 14,
     fontWeight: '600',
+  },
+  timeSectionHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    marginTop: 6,
+    marginBottom: 6,
+  },
+  timeSectionLabel: {
+    marginTop: 0,
+    marginBottom: 0,
+    letterSpacing: 0.2,
+    fontSize: 11,
+    fontWeight: '600',
+  },
+  timeInputRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    marginBottom: 8,
+  },
+  timeInputField: {
+    flex: 1,
+    marginBottom: 0,
+  },
+  timePreviewPill: {
+    borderRadius: 10,
+    borderWidth: 1,
+    paddingHorizontal: 10,
+    paddingVertical: 9,
+  },
+  timePreviewText: {
+    fontSize: 12,
+    fontWeight: '700',
   },
 })

@@ -18,6 +18,17 @@ Uses the same Supabase project (configured in `mobile/.env.local`, gitignored):
 
 Card `description` stores JSON `{ description, due, progress }` — handled by `parseCardMetadata` and `serializeCardMetadata` in `src/types/kanban.ts`.
 
+## Offline-First & Closed-App Background Sync
+
+- Local board cache & durable per-user outbox live in `src/lib/offlineStore.ts` (`AsyncStorage`).
+- Mutex-safe sync engine with temp-ID rewriting & server-row merge lives in `src/lib/syncEngine.ts`.
+- Android `WorkManager` closed-app sync task (`NORTHSTAR_OFFLINE_SYNC`, min interval 15 min) lives in `src/lib/backgroundSync.ts` and is registered at top level in `index.ts`.
+- Install the 3 required native packages before running `tsc` or building:
+  ```cmd
+  npx.cmd expo install expo-background-task expo-task-manager @react-native-community/netinfo
+  ```
+- **Note:** Foreground offline saving & auto-sync on reconnect work in Expo Go too, while true **closed-app Android background sync** requires a dev build or `.apk` (and Android may delay periodic `WorkManager` runs under Doze/battery optimization).
+
 ## Useful Commands (run inside `mobile/`)
 
 ```powershell

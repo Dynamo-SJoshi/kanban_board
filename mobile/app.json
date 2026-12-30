@@ -22,22 +22,31 @@
       },
       "predictiveBackGestureEnabled": false,
       "permissions": [
+        "ACCESS_NETWORK_STATE",
         "POST_NOTIFICATIONS",
         "RECEIVE_BOOT_COMPLETED",
         "VIBRATE"
       ]
     },
     "web": {
-      "favicon": "./assets/favicon.png"
+      "favicon": "./assets/favicon.webp"
     },
     "plugins": [
       [
         "expo-notifications",
         {
+          "icon": "./assets/notification-icon.png",
           "color": "#0891b2",
           "defaultChannel": "northstar-reminders"
         }
-      ]
-    ]
+      ],
+      "expo-background-task",
+      "./modules/focus-guard/app.plugin.js"
+    ],
+    "extra": {
+      "eas": {
+        "projectId": "28957e43-4745-4bec-ba76-1c125bdb7da6"
+      }
+    }
   }
 }

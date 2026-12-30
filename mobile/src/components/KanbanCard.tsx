@@ -2,10 +2,13 @@ import { memo, useEffect, useRef, useState } from 'react'
 import { Pressable, StyleSheet, Text, TextInput, View } from 'react-native'
 import { CalendarDays, CheckCircle2, GripVertical, X } from 'lucide-react-native'
 import type { Card, CardUpdateInput } from '../types/kanban'
+import { formatTime12h } from '../lib/focusGuardRules'
 import {
+  formatLocalISODate,
   formatShortDate,
   getClassificationColors,
   getDueDateAlert,
+  getTodayMidnight,
   type ThemeColors,
 } from '../theme'
 
@@ -13,6 +16,7 @@ type KanbanCardProps = {
   card: Card
   columnId: string
   theme: ThemeColors
+  localDueTime?: string
   onDeleteCard: (columnId: string, cardId: string) => void
   onUpdateCard: (columnId: string, cardId: string, updates: CardUpdateInput) => void
   onOpenDuePicker: (columnId: string, card: Card) => void
@@ -24,6 +28,7 @@ export const KanbanCard = memo(function KanbanCard({
   card,
   columnId,
   theme,
+  localDueTime,
   onDeleteCard,
   onUpdateCard,
   onOpenDuePicker,
@@ -45,6 +50,15 @@ export const KanbanCard = memo(function KanbanCard({
   const dueAlert = getDueDateAlert(card, theme)
   const isOverdue = dueAlert?.isAlert ?? false
   const isSuccess = dueAlert?.isSuccess ?? false
+  const isDueToday =
+    typeof card.due === 'string' && card.due.trim() === formatLocalISODate(getTodayMidnight())
+  const dueChipLabel = card.due
+    ? localDueTime
+      ? `${isDueToday ? 'Today' : formatShortDate(card.due)} · ${formatTime12h(localDueTime)}`
+      : isDueToday
+      ? 'Today'
+      : formatShortDate(card.due)
+    : 'Set date'
 
   function commitTitle() {
     if (isCommittingRef.current) return
@@ -61,6 +75,28 @@ export const KanbanCard = memo(function KanbanCard({
     }, 0)
   }
 
+  // Use solid opaque surfaces on Android so elevation shadows never bleed
+  // through translucent rgba() card interiors.
+  const cardBg = isOverdue
+    ? theme.isDark
+      ? '#1d131a'
+      : '#fff5f5'
+    : isSuccess
+    ? theme.isDark
+      ? '#0f1f1b'
+      : '#f2fcf7'
+    : theme.cardBg
+
+  const borderColor = isOverdue
+    ? theme.isDark
+      ? '#dc2626'
+      : '#ef4444'
+    : isSuccess
+    ? theme.isDark
+      ? '#10b981'
+      : '#34d399'
+    : theme.cardBorder
+
   return (
     <Pressable
       onLongPress={() => onOpenMoveSheet(columnId, card)}
@@ -68,28 +104,13 @@ export const KanbanCard = memo(function KanbanCard({
       style={[
         styles.card,
         {
-          backgroundColor: isOverdue
-            ? theme.isDark
-              ? 'rgba(136, 19, 55, 0.16)'
-              : 'rgba(255, 241, 242, 0.5)'
-            : isSuccess
-            ? theme.isDark
-              ? 'rgba(6, 78, 59, 0.22)'
-              : 'rgba(236, 253, 245, 0.7)'
-            : theme.cardBg,
-          borderColor: isOverdue
-            ? theme.danger
-            : isSuccess
-            ? theme.success
-            : theme.cardBorder,
-          shadowColor: isOverdue
-            ? theme.danger
-            : isSuccess
-            ? theme.success
-            : '#0f172a',
-          shadowOpacity: isOverdue ? 0.28 : isSuccess ? 0.2 : theme.isDark ? 0.28 : 0.07,
-          shadowRadius: isOverdue || isSuccess ? 12 : 14,
-          elevation: isOverdue || isSuccess ? 5 : 2,
+          backgroundColor: cardBg,
+          borderColor,
+          borderWidth: isOverdue || isSuccess ? 1.5 : 1,
+          shadowColor: '#0f172a',
+          shadowOpacity: theme.isDark ? 0.25 : 0.06,
+          shadowRadius: 8,
+          elevation: theme.isDark ? 1 : 2,
         },
       ]}
     >
@@ -191,7 +212,7 @@ export const KanbanCard = memo(function KanbanCard({
         >
           <CalendarDays size={13} color={theme.textMuted} />
           <Text style={[styles.chipText, { color: theme.textMain }]}>
-            {formatShortDate(card.due)}
+            {dueChipLabel}
           </Text>
         </Pressable>
 
@@ -218,10 +239,11 @@ export const KanbanCard = memo(function KanbanCard({
 
 const styles = StyleSheet.create({
   card: {
-    borderRadius: 18,
-    borderWidth: 2,
+    borderRadius: 16,
+    borderWidth: 1,
     padding: 15,
-    shadowOffset: { width: 0, height: 6 },
+    overflow: 'hidden',
+    shadowOffset: { width: 0, height: 3 },
   },
   topRow: {
     flexDirection: 'row',

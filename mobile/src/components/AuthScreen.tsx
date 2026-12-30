@@ -215,7 +215,7 @@ export function AuthScreen({
     setMessage('')
     const name = provider === 'github' ? 'GitHub' : 'Google'
     setError(
-      `${name} sign-in needs native OAuth deep-link setup (expo-auth-session) before it works in the Android APK. Please use Email & Password for now.`,
+      `${name} sign-in isn't available in the mobile app yet. Please sign in with your email and password.`,
     )
   }
 
