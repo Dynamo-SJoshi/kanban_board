@@ -18,6 +18,7 @@ export type OutboxPayload =
   | {
       type: 'add_column'
       tempId: string
+      clientId?: string
       boardId: string
       title: string
       accent: string
@@ -40,6 +41,7 @@ export type OutboxPayload =
   | {
       type: 'add_card'
       tempId: string
+      clientId?: string
       columnId: string
       title: string
       classification: string
@@ -69,6 +71,33 @@ export type OutboxOp = OutboxPayload & {
   attempts: number
 }
 
+export class OutboxStorageError extends Error {
+  readonly isStorageError = true
+
+  constructor(message: string, cause?: unknown) {
+    super(message)
+    this.name = 'OutboxStorageError'
+    if (cause !== undefined) {
+      ;(this as { cause?: unknown }).cause = cause
+    }
+  }
+}
+
+export function isStorageQuotaError(error: unknown): boolean {
+  if (error instanceof OutboxStorageError) return true
+  if (!error || typeof error !== 'object') return false
+  const rec = error as Record<string, unknown>
+  if (rec.isStorageError === true) return true
+  const msg = typeof rec.message === 'string' ? rec.message.toLowerCase() : ''
+  return (
+    msg.includes('quota') ||
+    msg.includes('sqlite_full') ||
+    msg.includes('database or disk is full') ||
+    msg.includes('no space left') ||
+    msg.includes('storage')
+  )
+}
+
 const BOARD_CACHE_PREFIX = '@northstar:board-cache:'
 const OUTBOX_PREFIX = '@northstar:outbox:'
 const TEMP_ID_MAP_PREFIX = '@northstar:temp-ids:'
@@ -77,7 +106,7 @@ const TEMP_ID_MAP_PREFIX = '@northstar:temp-ids:'
 // and background workers never overwrite each other's queued mutations.
 let storageChain: Promise<unknown> = Promise.resolve()
 
-function withStorageLock<T>(task: () => Promise<T>): Promise<T> {
+export function withStorageLock<T>(task: () => Promise<T>): Promise<T> {
   const run = storageChain.then(task, task)
   storageChain = run.catch(() => {})
   return run
@@ -93,6 +122,19 @@ export function makeTempColumnId(): string {
 
 export function makeTempCardId(): string {
   return `local-card-${Date.now()}-${Math.random().toString(36).slice(2, 9)}`
+}
+
+export function makeClientUuid(): string {
+  const cryptoObj = globalThis.crypto as { randomUUID?: () => string } | undefined
+  if (cryptoObj && typeof cryptoObj.randomUUID === 'function') {
+    return cryptoObj.randomUUID()
+  }
+  // RFC-4122 v4 fallback for runtimes without crypto.randomUUID
+  return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, (ch) => {
+    const r = Math.floor(Math.random() * 16)
+    const v = ch === 'x' ? r : (r & 0x3) | 0x8
+    return v.toString(16)
+  })
 }
 
 function makeOpId(): string {
@@ -146,11 +188,18 @@ export async function loadOutbox(userId: string): Promise<OutboxOp[]> {
 }
 
 export async function saveOutbox(userId: string, ops: OutboxOp[]): Promise<void> {
-  if (ops.length === 0) {
-    await AsyncStorage.removeItem(`${OUTBOX_PREFIX}${userId}`)
-    return
+  try {
+    if (ops.length === 0) {
+      await AsyncStorage.removeItem(`${OUTBOX_PREFIX}${userId}`)
+      return
+    }
+    await AsyncStorage.setItem(`${OUTBOX_PREFIX}${userId}`, JSON.stringify(ops))
+  } catch (err) {
+    throw new OutboxStorageError(
+      'Unable to save pending offline changes. Device storage may be full.',
+      err,
+    )
   }
-  await AsyncStorage.setItem(`${OUTBOX_PREFIX}${userId}`, JSON.stringify(ops))
 }
 
 export async function loadTempIdMap(userId: string): Promise<Record<string, string>> {
@@ -169,11 +218,15 @@ export async function saveTempIdMap(
   userId: string,
   map: Record<string, string>,
 ): Promise<void> {
-  if (Object.keys(map).length === 0) {
-    await AsyncStorage.removeItem(`${TEMP_ID_MAP_PREFIX}${userId}`)
-    return
+  try {
+    if (Object.keys(map).length === 0) {
+      await AsyncStorage.removeItem(`${TEMP_ID_MAP_PREFIX}${userId}`)
+      return
+    }
+    await AsyncStorage.setItem(`${TEMP_ID_MAP_PREFIX}${userId}`, JSON.stringify(map))
+  } catch {
+    // Non-fatal: temp IDs will be retried cleanly
   }
-  await AsyncStorage.setItem(`${TEMP_ID_MAP_PREFIX}${userId}`, JSON.stringify(map))
 }
 
 /**
@@ -210,6 +263,16 @@ export function rewriteTempIdInOutbox(
         return op
     }
   })
+}
+
+function makeDeleteCardOp(cardId: string): OutboxOp {
+  return {
+    id: makeOpId(),
+    createdAt: new Date().toISOString(),
+    attempts: 0,
+    type: 'delete_card',
+    cardId,
+  }
 }
 
 /**
@@ -255,13 +318,39 @@ function compactAndAppend(existing: OutboxOp[], payload: OutboxPayload): OutboxO
     return [...existing, newOp]
   }
 
-  // Deleting a column cancels obsolete queued ops targeting it and its local cards
-  // (for real server IDs, we still append delete_column to remove it remotely).
+  // Deleting a column cancels obsolete queued ops targeting it and its local cards,
+  // AND emits explicit delete_card ops for real server cards moved into this column
+  // offline (otherwise deleting the column remotely won't cascade-delete them).
   if (payload.type === 'delete_column') {
     const localCardIds = new Set<string>()
     for (const op of existing) {
       if (op.type === 'add_card' && op.columnId === payload.columnId) {
         localCardIds.add(op.tempId)
+      }
+    }
+
+    // Track the latest queued column target per card to identify real cards
+    // currently sitting in the deleted column via unsynced move_positions.
+    const latestColumnByCard = new Map<string, string>()
+    for (const op of existing) {
+      if (op.type === 'move_positions') {
+        for (const c of op.changes) {
+          latestColumnByCard.set(c.cardId, c.columnId)
+        }
+      }
+    }
+
+    const realCardsMovedIntoColumn = new Set<string>()
+    for (const [cardId, targetColId] of latestColumnByCard.entries()) {
+      if (targetColId === payload.columnId && !isTempId(cardId)) {
+        realCardsMovedIntoColumn.add(cardId)
+      }
+    }
+
+    const alreadyDeletingRealCards = new Set<string>()
+    for (const op of existing) {
+      if (op.type === 'delete_card' && !isTempId(op.cardId)) {
+        alreadyDeletingRealCards.add(op.cardId)
       }
     }
 
@@ -284,6 +373,12 @@ function compactAndAppend(existing: OutboxOp[], payload: OutboxPayload): OutboxO
         ) {
           return false
         }
+        if (
+          (op.type === 'update_card' || op.type === 'record_early_completion') &&
+          realCardsMovedIntoColumn.has(op.cardId)
+        ) {
+          return false
+        }
         if (op.type === 'delete_column' && op.columnId === payload.columnId) {
           return false
         }
@@ -294,57 +389,74 @@ function compactAndAppend(existing: OutboxOp[], payload: OutboxPayload): OutboxO
           ? {
               ...op,
               changes: op.changes.filter(
-                (c) => c.columnId !== payload.columnId && !localCardIds.has(c.cardId),
+                (c) =>
+                  c.columnId !== payload.columnId &&
+                  !localCardIds.has(c.cardId) &&
+                  !realCardsMovedIntoColumn.has(c.cardId),
               ),
             }
           : op,
       )
       .filter((op) => op.type !== 'move_positions' || op.changes.length > 0)
 
-    return isTempId(payload.columnId) ? pruned : [...pruned, newOp]
+    const explicitDeleteOps: OutboxOp[] = []
+    for (const cardId of realCardsMovedIntoColumn) {
+      if (!alreadyDeletingRealCards.has(cardId)) {
+        explicitDeleteOps.push(makeDeleteCardOp(cardId))
+      }
+    }
+
+    const result = [...pruned, ...explicitDeleteOps]
+    return isTempId(payload.columnId) ? result : [...result, newOp]
   }
 
-  // Merge update_card into existing update_card for the same card
+  // Merge update_card into existing update_card for the same card.
+  // If progress reverts away from 'Done', drop any queued record_early_completion.
   if (payload.type === 'update_card') {
-    for (let i = existing.length - 1; i >= 0; i--) {
-      const op = existing[i]
+    const revertedFromDone =
+      payload.updates.progress !== undefined && payload.updates.progress !== 'Done'
+    const base = revertedFromDone
+      ? existing.filter(
+          (op) => !(op.type === 'record_early_completion' && op.cardId === payload.cardId),
+        )
+      : existing
+
+    for (let i = base.length - 1; i >= 0; i--) {
+      const op = base[i]
       if (op.type === 'update_card' && op.cardId === payload.cardId) {
-        const copy = [...existing]
+        const copy = [...base]
         copy[i] = { ...op, updates: { ...op.updates, ...payload.updates } }
         return copy
       }
     }
-    return [...existing, newOp]
+    return [...base, newOp]
   }
 
-  // Deleting a local-only card cancels its add/update/early/move ops
+  // Deleting a card cancels its add (if local) plus obsolete update/early/move ops
   if (payload.type === 'delete_card') {
-    if (isTempId(payload.cardId)) {
-      return existing
-        .filter((op) => {
-          if (op.type === 'add_card' && op.tempId === payload.cardId) return false
-          if (
-            (op.type === 'update_card' ||
-              op.type === 'delete_card' ||
-              op.type === 'record_early_completion') &&
-            op.cardId === payload.cardId
-          ) {
-            return false
-          }
-          return true
-        })
-        .map((op) =>
-          op.type === 'move_positions'
-            ? { ...op, changes: op.changes.filter((c) => c.cardId !== payload.cardId) }
-            : op,
-        )
-        .filter((op) => op.type !== 'move_positions' || op.changes.length > 0)
-    }
-    // Remove superseded pending updates for the deleted server card
-    const cleaned = existing.filter(
-      (op) => !(op.type === 'update_card' && op.cardId === payload.cardId),
-    )
-    return [...cleaned, newOp]
+    const cleaned = existing
+      .filter((op) => {
+        if (isTempId(payload.cardId) && op.type === 'add_card' && op.tempId === payload.cardId) {
+          return false
+        }
+        if (
+          (op.type === 'update_card' ||
+            op.type === 'delete_card' ||
+            op.type === 'record_early_completion') &&
+          op.cardId === payload.cardId
+        ) {
+          return false
+        }
+        return true
+      })
+      .map((op) =>
+        op.type === 'move_positions'
+          ? { ...op, changes: op.changes.filter((c) => c.cardId !== payload.cardId) }
+          : op,
+      )
+      .filter((op) => op.type !== 'move_positions' || op.changes.length > 0)
+
+    return isTempId(payload.cardId) ? cleaned : [...cleaned, newOp]
   }
 
   // Deduplicate record_early_completion for same cardId
@@ -406,6 +518,50 @@ export function enqueueOutboxOp(
 export function replaceOutbox(userId: string, ops: OutboxOp[]): Promise<void> {
   return withStorageLock(async () => {
     await saveOutbox(userId, ops)
+  })
+}
+
+/**
+ * Atomically removes ONLY the op matching `opId` from the live outbox,
+ * optionally rewriting `tempId -> realId` in all remaining live ops.
+ * Prevents background/UI races from dropping newly enqueued mutations.
+ */
+export function removeOutboxOpById(
+  userId: string,
+  opId: string,
+  tempIdMapping?: { tempId: string; realId: string },
+): Promise<OutboxOp[]> {
+  return withStorageLock(async () => {
+    const live = await loadOutbox(userId)
+    let next = live.filter((op) => op.id !== opId)
+    if (tempIdMapping) {
+      next = rewriteTempIdInOutbox(next, tempIdMapping.tempId, tempIdMapping.realId)
+    }
+    await saveOutbox(userId, next)
+    return next
+  })
+}
+
+/**
+ * Atomically updates ONLY the op matching `opId` inside the live outbox.
+ */
+export function updateOutboxOpById(
+  userId: string,
+  opId: string,
+  updater: (op: OutboxOp) => OutboxOp,
+): Promise<OutboxOp[]> {
+  return withStorageLock(async () => {
+    const live = await loadOutbox(userId)
+    let changed = false
+    const next = live.map((op) => {
+      if (op.id !== opId) return op
+      changed = true
+      return updater(op)
+    })
+    if (changed) {
+      await saveOutbox(userId, next)
+    }
+    return next
   })
 }
 
@@ -526,25 +682,38 @@ export function applyOutboxToColumns(serverColumns: Column[], ops: OutboxOp[]): 
         break
       }
       case 'move_positions': {
+        if (next.length === 0) break
         const changeMap = new Map(op.changes.map((c) => [c.cardId, c]))
         const movingCards = new Map<string, Card>()
+        const originColByCard = new Map<string, string>()
 
         next = next.map((col) => ({
           ...col,
           cards: col.cards.filter((c) => {
             if (changeMap.has(c.id)) {
               movingCards.set(c.id, c)
+              originColByCard.set(c.id, col.id)
               return false
             }
             return true
           }),
         }))
 
+        const existingColIds = new Set(next.map((c) => c.id))
         for (const change of op.changes) {
           const card = movingCards.get(change.cardId)
           if (!card) continue
+          // Guard against remotely deleted target columns: keep card visible in
+          // its original column (or first remaining column) instead of dropping it.
+          const originColId = originColByCard.get(change.cardId)
+          const fallbackColId =
+            originColId && existingColIds.has(originColId) ? originColId : next[0].id
+          const resolvedColId = existingColIds.has(change.columnId)
+            ? change.columnId
+            : fallbackColId
+
           next = next.map((col) =>
-            col.id === change.columnId
+            col.id === resolvedColId
               ? {
                   ...col,
                   cards: [...col.cards, { ...card, position: change.position }].sort(

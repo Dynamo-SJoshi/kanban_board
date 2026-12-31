@@ -30,6 +30,7 @@ internal object AppCatalog {
     "com.google.android.dialer",
     "com.samsung.android.dialer",
     "com.samsung.android.incallui",
+    "com.android.incallui",
     "com.android.phone",
     "com.android.server.telecom",
     "com.android.emergency",
@@ -38,6 +39,10 @@ internal object AppCatalog {
     "com.google.android.apps.messaging",
     "com.samsung.android.messaging",
     "com.android.settings",
+    "com.android.permissioncontroller",
+    "com.google.android.permissioncontroller",
+    "com.android.packageinstaller",
+    "com.google.android.packageinstaller",
     "com.android.deskclock",
     "com.google.android.deskclock",
     "com.sec.android.app.clockpackage",
@@ -76,12 +81,7 @@ internal object AppCatalog {
       addCategory(Intent.CATEGORY_LAUNCHER)
     }
 
-    val resolved: List<ResolveInfo> = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-      pm.queryIntentActivities(launchIntent, PackageManager.ResolveInfoFlags.of(0L))
-    } else {
-      @Suppress("DEPRECATION")
-      pm.queryIntentActivities(launchIntent, 0)
-    }
+    val resolved: List<ResolveInfo> = queryAllActivities(pm, launchIntent)
 
     val seen = mutableSetOf<String>()
     val result = mutableListOf<Map<String, Any>>()
@@ -111,7 +111,7 @@ internal object AppCatalog {
 
     return result.sortedWith(
       compareBy<Map<String, Any>>(
-        { (it["category"] as? String) != "app" }, // regular apps first or essentials clearly sorted
+        { (it["category"] as? String) != "app" },
         { (it["label"] as? String ?: "").lowercase(Locale.US) }
       )
     )
@@ -161,6 +161,22 @@ internal object AppCatalog {
     }
   }
 
+  private fun queryAllActivities(pm: PackageManager, intent: Intent): List<ResolveInfo> {
+    return try {
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        pm.queryIntentActivities(
+          intent,
+          PackageManager.ResolveInfoFlags.of(PackageManager.MATCH_ALL.toLong())
+        )
+      } else {
+        @Suppress("DEPRECATION")
+        pm.queryIntentActivities(intent, PackageManager.MATCH_ALL)
+      }
+    } catch (_: Throwable) {
+      emptyList()
+    }
+  }
+
   private fun drawableToBitmap48(drawable: Drawable): Bitmap {
     if (drawable is BitmapDrawable && drawable.bitmap != null) {
       val src = drawable.bitmap
@@ -187,43 +203,32 @@ internal object AppCatalog {
     } catch (_: Throwable) {
     }
 
-    // Default SMS app
-    try {
-      val smsIntent = Intent(Intent.ACTION_SENDTO, Uri.parse("smsto:"))
-      resolveDefaultPackage(pm, smsIntent)?.let { set.add(it) }
-    } catch (_: Throwable) {
+    // All dialer apps on multi-dialer devices
+    queryAllActivities(pm, Intent(Intent.ACTION_DIAL)).forEach { info ->
+      info.activityInfo?.packageName?.let { set.add(it) }
     }
 
-    // Default home launcher
-    try {
-      val homeIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
-      resolveDefaultPackage(pm, homeIntent)?.let { set.add(it) }
-    } catch (_: Throwable) {
+    // All SMS apps
+    queryAllActivities(pm, Intent(Intent.ACTION_SENDTO, Uri.parse("smsto:"))).forEach { info ->
+      info.activityInfo?.packageName?.let { set.add(it) }
     }
 
-    // Default settings app
-    try {
-      resolveDefaultPackage(pm, Intent(Settings.ACTION_SETTINGS))?.let { set.add(it) }
-    } catch (_: Throwable) {
+    // All home launchers on multi-launcher devices
+    queryAllActivities(pm, Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)).forEach { info ->
+      info.activityInfo?.packageName?.let { set.add(it) }
     }
 
-    // Default clock/alarm app
-    try {
-      resolveDefaultPackage(pm, Intent(AlarmClock.ACTION_SHOW_ALARMS))?.let { set.add(it) }
-    } catch (_: Throwable) {
+    // Settings apps
+    queryAllActivities(pm, Intent(Settings.ACTION_SETTINGS)).forEach { info ->
+      info.activityInfo?.packageName?.let { set.add(it) }
+    }
+
+    // Clock/alarm apps
+    queryAllActivities(pm, Intent(AlarmClock.ACTION_SHOW_ALARMS)).forEach { info ->
+      info.activityInfo?.packageName?.let { set.add(it) }
     }
 
     return set
-  }
-
-  private fun resolveDefaultPackage(pm: PackageManager, intent: Intent): String? {
-    val info = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-      pm.resolveActivity(intent, PackageManager.ResolveInfoFlags.of(PackageManager.MATCH_DEFAULT_ONLY.toLong()))
-    } else {
-      @Suppress("DEPRECATION")
-      pm.resolveActivity(intent, PackageManager.MATCH_DEFAULT_ONLY)
-    }
-    return info?.activityInfo?.packageName
   }
 
   private fun isEssentialPackage(

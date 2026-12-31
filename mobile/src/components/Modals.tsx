@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import {
   ActivityIndicator,
   KeyboardAvoidingView,
@@ -11,28 +11,26 @@ import {
   TextInput,
   View,
 } from 'react-native'
-import { SafeAreaView } from 'react-native-safe-area-context'
-import {
-  Activity,
-  ArrowDown,
-  ArrowRight,
-  ArrowUp,
-  Bell,
-  CalendarDays,
-  Check,
-  Clock,
-  Columns3,
-  Gauge,
-  History,
-  LogOut,
-  Moon,
-  Pencil,
-  Plus,
-  Shield,
-  Sun,
-  Trash2,
-  X,
-} from 'lucide-react-native'
+import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context'
+import Activity from 'lucide-react-native/icons/activity'
+import ArrowDown from 'lucide-react-native/icons/arrow-down'
+import ArrowRight from 'lucide-react-native/icons/arrow-right'
+import ArrowUp from 'lucide-react-native/icons/arrow-up'
+import Bell from 'lucide-react-native/icons/bell'
+import CalendarDays from 'lucide-react-native/icons/calendar-days'
+import Check from 'lucide-react-native/icons/check'
+import Clock from 'lucide-react-native/icons/clock'
+import Columns3 from 'lucide-react-native/icons/columns-3'
+import Gauge from 'lucide-react-native/icons/gauge'
+import History from 'lucide-react-native/icons/history'
+import LogOut from 'lucide-react-native/icons/log-out'
+import Moon from 'lucide-react-native/icons/moon'
+import Pencil from 'lucide-react-native/icons/pencil'
+import Plus from 'lucide-react-native/icons/plus'
+import { SentryGuardIcon } from './SentryGuardIcon'
+import Sun from 'lucide-react-native/icons/sun'
+import Trash2 from 'lucide-react-native/icons/trash-2'
+import X from 'lucide-react-native/icons/x'
 import { formatTime12h, isValidTimeHHMM } from '../lib/focusGuardRules'
 import {
   CLASSIFICATION_OPTIONS,
@@ -336,7 +334,7 @@ export function DueDateModal({
           <View style={styles.timeSectionHeader}>
             <Clock size={12} color={theme.textMuted} />
             <Text style={[styles.fieldLabel, styles.timeSectionLabel, { color: theme.textMuted }]}>
-              Completion time (saved on this phone for Focus Guard)
+              Completion time (saved on this phone for Sentry)
             </Text>
           </View>
           <View style={styles.timeInputRow}>
@@ -467,9 +465,17 @@ export function MoveCardModal({
 }) {
   const [description, setDescription] = useState('')
   const [classification, setClassification] = useState('')
+  const lastInitializedCardIdRef = useRef<string | null>(null)
 
   useEffect(() => {
-    if (visible && card) {
+    if (!visible || !card) {
+      lastInitializedCardIdRef.current = null
+      return
+    }
+    // Only reset draft inputs when opening the sheet or switching to a different card,
+    // so background Realtime / sync updates never wipe unsaved edits.
+    if (lastInitializedCardIdRef.current !== card.id) {
+      lastInitializedCardIdRef.current = card.id
       setDescription(card.description ?? '')
       setClassification(card.classification)
     }
@@ -930,11 +936,15 @@ export function UserMenuModal({
   onSignOut: () => void
   onClose: () => void
 }) {
+  const insets = useSafeAreaInsets()
   const initial = email?.trim().charAt(0).toUpperCase() || 'U'
 
   return (
     <Modal visible={visible} transparent animationType="fade" onRequestClose={onClose}>
-      <Pressable style={[styles.menuBackdrop, { backgroundColor: theme.backdrop }]} onPress={onClose}>
+      <Pressable
+        style={[styles.menuBackdrop, { backgroundColor: theme.backdrop, paddingTop: insets.top + 64 }]}
+        onPress={onClose}
+      >
         <Pressable
           style={[
             styles.menuCard,
@@ -970,14 +980,14 @@ export function UserMenuModal({
               style={styles.menuItemSpace}
             >
               <View style={styles.inlineTitle}>
-                <Shield size={16} color={focusGuardActive ? theme.accent : theme.textMuted} />
+                <SentryGuardIcon size={16} color={focusGuardActive ? theme.accent : theme.textMuted} />
                 <Text
                   style={[
                     styles.menuItemText,
                     { color: focusGuardActive ? theme.accentText : theme.textMain },
                   ]}
                 >
-                  Focus Guard
+                  Sentry
                 </Text>
               </View>
               <View
@@ -1294,7 +1304,6 @@ const styles = StyleSheet.create({
   menuBackdrop: {
     flex: 1,
     alignItems: 'flex-end',
-    paddingTop: 120,
     paddingRight: 16,
   },
   menuCard: {

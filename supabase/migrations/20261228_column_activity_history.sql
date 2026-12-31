@@ -18,9 +18,8 @@ DECLARE
 BEGIN
   IF TG_OP = 'INSERT' THEN
     -- Ensure board still exists (guards against race conditions)
-    SELECT EXISTS(
-      SELECT 1 FROM public.boards WHERE id = NEW.board_id
-    ) INTO v_board_exists;
+    PERFORM 1 FROM public.boards WHERE id = NEW.board_id FOR KEY SHARE;
+    v_board_exists := FOUND;
 
     IF v_board_exists THEN
       v_actor := COALESCE(auth.uid(), NEW.owner_id);
@@ -72,9 +71,8 @@ BEGIN
 
   ELSIF TG_OP = 'DELETE' THEN
     -- Skip logging when an entire board is cascading out of existence
-    SELECT EXISTS(
-      SELECT 1 FROM public.boards WHERE id = OLD.board_id
-    ) INTO v_board_exists;
+    PERFORM 1 FROM public.boards WHERE id = OLD.board_id FOR KEY SHARE;
+    v_board_exists := FOUND;
 
     IF v_board_exists THEN
       SELECT count(*)::integer
@@ -101,6 +99,8 @@ BEGIN
   RETURN NULL;
 END;
 $$;
+
+REVOKE ALL ON FUNCTION public.log_column_activity() FROM PUBLIC, anon, authenticated;
 
 -- Use separate triggers so DELETE counts child cards BEFORE ON DELETE CASCADE removes them.
 DROP TRIGGER IF EXISTS trg_columns_log_insert_update ON public.columns;

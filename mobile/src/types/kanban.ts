@@ -59,7 +59,15 @@ export type ActivityLog = {
   board_id: string
   user_id: string
   card_title: string
-  action: 'created' | 'moved' | 'deleted' | string
+  action:
+    | 'created'
+    | 'moved'
+    | 'deleted'
+    | 'column_created'
+    | 'column_renamed'
+    | 'column_wip_updated'
+    | 'column_deleted'
+    | (string & {})
   details: {
     from_column?: string
     to_column?: string

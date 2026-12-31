@@ -44,20 +44,12 @@ class TaskReminderReceiver : BroadcastReceiver() {
         val isNowDone = FocusTimeUtils.isDoneProgress(nextProgress)
         val wasBeforeTarget = FocusTimeUtils.isBeforeTarget(task.dueDate, task.dueTime, nowMs)
 
-        // Update local override and snapshot immediately for instant lock/UI response.
-        FocusGuardStore.upsertOverride(
+        // Atomically update override, snapshot, and pending action queue.
+        FocusGuardStore.applyProgressUpdate(
           appCtx,
-          LocalTaskOverride(
-            cardId = cardId,
-            progress = nextProgress,
-            updatedAtMs = nowMs
-          )
-        )
-        applyProgressToSnapshot(appCtx, snapshot, cardId, nextProgress)
-
-        FocusGuardStore.enqueuePendingAction(
-          appCtx,
-          PendingNativeAction(
+          cardId = cardId,
+          newProgress = nextProgress,
+          action = PendingNativeAction(
             id = UUID.randomUUID().toString(),
             userId = snapshot.userId,
             cardId = cardId,
@@ -65,7 +57,8 @@ class TaskReminderReceiver : BroadcastReceiver() {
             newProgress = nextProgress,
             wasBeforeTarget = wasBeforeTarget,
             createdAtMs = nowMs
-          )
+          ),
+          nowMs = nowMs
         )
 
         if (isNowDone) {
@@ -86,19 +79,11 @@ class TaskReminderReceiver : BroadcastReceiver() {
       TaskAlarmScheduler.ACTION_MARK_DONE -> {
         val wasBeforeTarget = FocusTimeUtils.isBeforeTarget(task.dueDate, task.dueTime, nowMs)
 
-        FocusGuardStore.upsertOverride(
+        FocusGuardStore.applyProgressUpdate(
           appCtx,
-          LocalTaskOverride(
-            cardId = cardId,
-            progress = "Done",
-            updatedAtMs = nowMs
-          )
-        )
-        applyProgressToSnapshot(appCtx, snapshot, cardId, "Done")
-
-        FocusGuardStore.enqueuePendingAction(
-          appCtx,
-          PendingNativeAction(
+          cardId = cardId,
+          newProgress = "Done",
+          action = PendingNativeAction(
             id = UUID.randomUUID().toString(),
             userId = snapshot.userId,
             cardId = cardId,
@@ -106,7 +91,8 @@ class TaskReminderReceiver : BroadcastReceiver() {
             newProgress = "Done",
             wasBeforeTarget = wasBeforeTarget,
             createdAtMs = nowMs
-          )
+          ),
+          nowMs = nowMs
         )
 
         TaskAlarmScheduler.cancelTaskAlarms(appCtx, cardId)
@@ -117,55 +103,24 @@ class TaskReminderReceiver : BroadcastReceiver() {
         val snoozeMs = snapshot.timers.snoozeMinutes.coerceAtLeast(1) * 60_000L
         val snoozeUntilMs = nowMs + snoozeMs
 
-        FocusGuardStore.upsertOverride(
+        FocusGuardStore.applySnoozeUpdate(
           appCtx,
-          LocalTaskOverride(
-            cardId = cardId,
-            snoozedUntilMs = snoozeUntilMs,
-            updatedAtMs = nowMs
-          )
-        )
-        applySnoozeToSnapshot(appCtx, snapshot, cardId, snoozeUntilMs)
-
-        FocusGuardStore.enqueuePendingAction(
-          appCtx,
-          PendingNativeAction(
+          cardId = cardId,
+          snoozeUntilMs = snoozeUntilMs,
+          action = PendingNativeAction(
             id = UUID.randomUUID().toString(),
             userId = snapshot.userId,
             cardId = cardId,
             type = "snooze",
             snoozeUntilMs = snoozeUntilMs,
             createdAtMs = nowMs
-          )
+          ),
+          nowMs = nowMs
         )
 
         TaskAlarmScheduler.scheduleSnoozeWakeup(appCtx, cardId, snoozeUntilMs)
         TaskAlarmScheduler.dismissTaskNotification(appCtx, cardId)
       }
     }
-  }
-
-  private fun applyProgressToSnapshot(
-    context: Context,
-    snapshot: NativeFocusSnapshot,
-    cardId: String,
-    newProgress: String
-  ) {
-    val updatedTasks = snapshot.tasks.map { task ->
-      if (task.id == cardId) task.copy(progress = newProgress) else task
-    }
-    FocusGuardStore.saveSnapshotInternal(context, snapshot.copy(tasks = updatedTasks))
-  }
-
-  private fun applySnoozeToSnapshot(
-    context: Context,
-    snapshot: NativeFocusSnapshot,
-    cardId: String,
-    snoozeUntilMs: Long
-  ) {
-    val updatedTasks = snapshot.tasks.map { task ->
-      if (task.id == cardId) task.copy(snoozedUntilMs = snoozeUntilMs) else task
-    }
-    FocusGuardStore.saveSnapshotInternal(context, snapshot.copy(tasks = updatedTasks))
   }
 }

@@ -27,6 +27,17 @@ internal object PermissionHelper {
   }
 
   fun isAccessibilityEnabled(context: Context): Boolean {
+    val masterEnabled = try {
+      Settings.Secure.getInt(
+        context.contentResolver,
+        Settings.Secure.ACCESSIBILITY_ENABLED,
+        0
+      ) == 1
+    } catch (_: Throwable) {
+      false
+    }
+    if (!masterEnabled) return false
+
     val expected = ComponentName(context, FocusGuardAccessibilityService::class.java)
     val enabledServices = try {
       Settings.Secure.getString(

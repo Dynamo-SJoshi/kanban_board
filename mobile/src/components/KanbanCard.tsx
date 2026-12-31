@@ -1,6 +1,9 @@
 import { memo, useEffect, useRef, useState } from 'react'
 import { Pressable, StyleSheet, Text, TextInput, View } from 'react-native'
-import { CalendarDays, CheckCircle2, GripVertical, X } from 'lucide-react-native'
+import CalendarDays from 'lucide-react-native/icons/calendar-days'
+import CheckCircle2 from 'lucide-react-native/icons/check-circle-2'
+import GripVertical from 'lucide-react-native/icons/grip-vertical'
+import X from 'lucide-react-native/icons/x'
 import type { Card, CardUpdateInput } from '../types/kanban'
 import { formatTime12h } from '../lib/focusGuardRules'
 import {

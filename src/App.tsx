@@ -115,10 +115,24 @@ type ActivityLog = {
   board_id: string
   user_id: string
   card_title: string
-  action: 'created' | 'moved' | 'deleted' | string
+  action:
+    | 'created'
+    | 'moved'
+    | 'deleted'
+    | 'column_created'
+    | 'column_renamed'
+    | 'column_wip_updated'
+    | 'column_deleted'
+    | (string & {})
   details: {
     from_column?: string
     to_column?: string
+    from_title?: string
+    to_title?: string
+    from_wip?: number | null
+    to_wip?: number | null
+    card_count?: number
+    entity?: string
     [key: string]: unknown
   } | null
   created_at: string
@@ -1188,15 +1202,20 @@ const KanbanColumn = memo(function KanbanColumn({
 
   const [isEditingWipLimit, setIsEditingWipLimit] = useState(false)
   const [wipInput, setWipInput] = useState(column.wipLimit !== undefined ? String(column.wipLimit) : '')
+  const wipCancelledRef = useRef(false)
 
   function saveWipLimit() {
+    if (wipCancelledRef.current) {
+      wipCancelledRef.current = false
+      return
+    }
     setIsEditingWipLimit(false)
     const val = wipInput.trim()
     if (val === '') {
       onUpdateWipLimit(column.id, undefined)
     } else {
       const parsed = parseInt(val, 10)
-      if (isNaN(parsed) || parsed < 0) {
+      if (isNaN(parsed) || parsed <= 0) {
         onUpdateWipLimit(column.id, undefined)
       } else {
         onUpdateWipLimit(column.id, parsed)
@@ -1275,8 +1294,12 @@ const KanbanColumn = memo(function KanbanColumn({
                     onChange={(e) => setWipInput(e.target.value)}
                     onBlur={saveWipLimit}
                     onKeyDown={(e) => {
-                      if (e.key === 'Enter') saveWipLimit()
+                      if (e.key === 'Enter') {
+                        wipCancelledRef.current = false
+                        saveWipLimit()
+                      }
                       if (e.key === 'Escape') {
+                        wipCancelledRef.current = true
                         setIsEditingWipLimit(false)
                         setWipInput(column.wipLimit !== undefined ? String(column.wipLimit) : '')
                       }
@@ -1288,6 +1311,7 @@ const KanbanColumn = memo(function KanbanColumn({
                   <button
                     type="button"
                     onClick={() => {
+                      wipCancelledRef.current = false
                       setWipInput(column.wipLimit !== undefined ? String(column.wipLimit) : '')
                       setIsEditingWipLimit(true)
                     }}
@@ -1499,6 +1523,8 @@ function App() {
   >(new Map())
   const toastTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const prevUserIdRef = useRef<string | null>(null)
+  const activeBoardIdRef = useRef<string | null>(null)
+  const cardUpdateQueuesRef = useRef<Map<string, Promise<void>>>(new Map())
   const boardLoadInFlightRef = useRef<Map<string, Promise<BoardRow>>>(new Map())
   const countedEarlyIdsRef = useRef<Set<string>>(new Set())
 
@@ -1658,6 +1684,10 @@ function App() {
     columnsRef.current = columns
   }, [columns])
 
+  useEffect(() => {
+    activeBoardIdRef.current = boardId
+  }, [boardId])
+
   const newCardTitlesRef = useRef(newCardTitles)
   useEffect(() => {
     newCardTitlesRef.current = newCardTitles
@@ -1695,6 +1725,8 @@ function App() {
       toastTimeoutRef.current = null
     }
     countedEarlyIdsRef.current.clear()
+    cardUpdateQueuesRef.current.clear()
+    activeBoardIdRef.current = null
     setBoardId(null)
     setColumns(initialColumns)
     setNewCardTitles({})
@@ -1848,6 +1880,7 @@ function App() {
           !pendingColumnDeletesRef.current.has(row.column_id),
       )
 
+      activeBoardIdRef.current = activeBoard.id
       setBoardId(activeBoard.id)
       setColumns(
         mapBoardRowsToColumns(visibleColumnRows, visibleCardRows),
@@ -1868,48 +1901,71 @@ function App() {
 
   // Silently refresh data when the user switches back to this tab
   useEffect(() => {
+    let cancelled = false
+    const activeUserId = user?.id ?? null
+    const activeBoardId = boardId
+
     function handleVisibilityChange() {
-      if (document.visibilityState === 'visible' && user && boardId && isSupabaseConfigured) {
+      if (
+        document.visibilityState === 'visible' &&
+        activeUserId &&
+        activeBoardId &&
+        isSupabaseConfigured
+      ) {
         Promise.all([
           supabase
             .from('columns')
             .select('id, title, accent, position, wip_limit')
-            .eq('board_id', boardId)
-            .eq('owner_id', user.id)
+            .eq('board_id', activeBoardId)
+            .eq('owner_id', activeUserId)
             .order('position', { ascending: true }),
           supabase
             .from('cards')
             .select('id, column_id, title, description, due, classification, position')
-            .eq('owner_id', user.id)
+            .eq('owner_id', activeUserId)
             .order('position', { ascending: true }),
           supabase
             .from('user_stats')
             .select('early_completions_count')
-            .eq('user_id', user.id)
+            .eq('user_id', activeUserId)
             .maybeSingle(),
-        ]).then(([colRes, cardRes, statsRes]) => {
-          if (!colRes.error && !cardRes.error && colRes.data && cardRes.data) {
-            const visibleColumnRows = (colRes.data as ColumnRow[]).filter(
-              (row) => !pendingColumnDeletesRef.current.has(row.id),
-            )
-            const visibleCardRows = (cardRes.data as CardRow[]).filter(
-              (row) =>
-                !pendingDeletesRef.current.has(row.id) &&
-                !pendingColumnDeletesRef.current.has(row.column_id),
-            )
-            setColumns(
-              mapBoardRowsToColumns(visibleColumnRows, visibleCardRows),
-            )
-          }
-          if (!statsRes.error && typeof statsRes.data?.early_completions_count === 'number') {
-            setEarlyCompletionsCount(statsRes.data.early_completions_count)
-          }
-        })
+        ])
+          .then(([colRes, cardRes, statsRes]) => {
+            if (
+              cancelled ||
+              prevUserIdRef.current !== activeUserId ||
+              activeBoardIdRef.current !== activeBoardId
+            ) {
+              return
+            }
+            if (!colRes.error && !cardRes.error && colRes.data && cardRes.data) {
+              const visibleColumnRows = (colRes.data as ColumnRow[]).filter(
+                (row) => !pendingColumnDeletesRef.current.has(row.id),
+              )
+              const visibleCardRows = (cardRes.data as CardRow[]).filter(
+                (row) =>
+                  !pendingDeletesRef.current.has(row.id) &&
+                  !pendingColumnDeletesRef.current.has(row.column_id),
+              )
+              setColumns(
+                mapBoardRowsToColumns(visibleColumnRows, visibleCardRows),
+              )
+            }
+            if (!statsRes.error && typeof statsRes.data?.early_completions_count === 'number') {
+              setEarlyCompletionsCount(statsRes.data.early_completions_count)
+            }
+          })
+          .catch(() => {
+            // Silently ignore transient refresh errors on tab focus
+          })
       }
     }
 
     document.addEventListener('visibilitychange', handleVisibilityChange)
-    return () => document.removeEventListener('visibilitychange', handleVisibilityChange)
+    return () => {
+      cancelled = true
+      document.removeEventListener('visibilitychange', handleVisibilityChange)
+    }
   }, [user, boardId])
 
   const fetchActivityLogs = useCallback(async () => {
@@ -2320,6 +2376,7 @@ function App() {
         .eq('id', cardId)
         .eq('owner_id', ownerId)
       if (error) {
+        if (prevUserIdRef.current !== ownerId) return
         setBoardError(getFriendlyAppError(error, 'delete_card'))
         setColumns((prev) =>
           prev.map((col) => {
@@ -2348,116 +2405,156 @@ function App() {
     })
   }, [user, showToastWithTimeout])
 
-  const updateCard = useCallback(async (columnId: string, cardId: string, updates: CardUpdateInput) => {
-    if (!user) return
-    const targetColumn = columnsRef.current.find((col) => col.id === columnId)
-    const currentCard = targetColumn?.cards.find((c) => c.id === cardId)
-    if (!currentCard) return
+  const updateCard = useCallback(
+    (columnId: string, cardId: string, updates: CardUpdateInput) => {
+      if (!user) return Promise.resolve()
+      const ownerId = user.id
+      const prevPromise = cardUpdateQueuesRef.current.get(cardId) ?? Promise.resolve()
 
-    const newTitle = updates.title !== undefined ? updates.title : currentCard.title
-    const newClassification = updates.classification !== undefined ? updates.classification : currentCard.classification
-    const newDescription =
-      updates.description === null
-        ? undefined
-        : updates.description !== undefined
-        ? updates.description
-        : currentCard.description
-    const newDue =
-      updates.due === null
-        ? undefined
-        : updates.due !== undefined
-        ? updates.due
-        : currentCard.due
-    const newProgress = updates.progress !== undefined ? updates.progress : (currentCard.progress ?? 'Yet to be started')
+      const run = async () => {
+        if (prevUserIdRef.current !== ownerId) return
 
-    const descriptionJson = serializeCardMetadata(newDescription, newDue, newProgress)
+        // Read the latest card state from columnsRef (falling back across columns if moved)
+        let targetColumn = columnsRef.current.find((col) => col.id === columnId)
+        let currentCard = targetColumn?.cards.find((c) => c.id === cardId)
+        if (!currentCard) {
+          targetColumn = columnsRef.current.find((col) => col.cards.some((c) => c.id === cardId))
+          currentCard = targetColumn?.cards.find((c) => c.id === cardId)
+        }
+        if (!currentCard) return
 
-    const { error } = await supabase
-      .from('cards')
-      .update({
-        title: newTitle,
-        classification: newClassification,
-        description: descriptionJson,
-        due: newDue || null,
-      })
-      .eq('id', cardId)
-      .eq('owner_id', user.id)
+        const newTitle = updates.title !== undefined ? updates.title : currentCard.title
+        const newClassification =
+          updates.classification !== undefined ? updates.classification : currentCard.classification
+        const newDescription =
+          updates.description === null
+            ? undefined
+            : updates.description !== undefined
+            ? updates.description
+            : currentCard.description
+        const newDue =
+          updates.due === null
+            ? undefined
+            : updates.due !== undefined
+            ? updates.due
+            : currentCard.due
+        const newProgress =
+          updates.progress !== undefined
+            ? updates.progress
+            : (currentCard.progress ?? 'Yet to be started')
 
-    if (error) {
-      setBoardError(getFriendlyAppError(error, 'update_card'))
-      return
-    }
+        const descriptionJson = serializeCardMetadata(newDescription, newDue, newProgress)
 
-    // Check if this was marked as done early
-    const wasDone = currentCard.progress === 'Done' || currentCard.classification === 'Done'
-    const isNowDone = newProgress === 'Done' || newClassification === 'Done'
+        const { error } = await supabase
+          .from('cards')
+          .update({
+            title: newTitle,
+            classification: newClassification,
+            description: descriptionJson,
+            due: newDue || null,
+          })
+          .eq('id', cardId)
+          .eq('owner_id', ownerId)
 
-    if (!wasDone && isNowDone && newDue && !countedEarlyIdsRef.current.has(cardId)) {
-      const dueDate = parseLocalDate(newDue)
-      const today = new Date()
-      today.setHours(0, 0, 0, 0)
-      
-      if (dueDate && today.getTime() <= dueDate.getTime()) {
-        countedEarlyIdsRef.current.add(cardId)
-        // Idempotent server-side RPC (deduplicates per card_id across sessions/devices)
-        supabase.rpc('record_early_completion', { p_card_id: cardId }).then(({ data: nextCount, error: rpcError }) => {
-          if (rpcError) {
-            countedEarlyIdsRef.current.delete(cardId)
-            console.error('Failed to record early completion:', rpcError)
-            return
+        if (prevUserIdRef.current !== ownerId) return
+
+        if (error) {
+          setBoardError(getFriendlyAppError(error, 'update_card'))
+          return
+        }
+
+        // Check if this was marked as done early
+        const wasDone = currentCard.progress === 'Done' || currentCard.classification === 'Done'
+        const isNowDone = newProgress === 'Done' || newClassification === 'Done'
+
+        if (!wasDone && isNowDone && newDue && !countedEarlyIdsRef.current.has(cardId)) {
+          const dueDate = parseLocalDate(newDue)
+          const today = new Date()
+          today.setHours(0, 0, 0, 0)
+
+          if (dueDate && today.getTime() <= dueDate.getTime()) {
+            countedEarlyIdsRef.current.add(cardId)
+            // Idempotent server-side RPC (deduplicates per card_id across sessions/devices)
+            supabase.rpc('record_early_completion', { p_card_id: cardId }).then(({ data: nextCount, error: rpcError }) => {
+              if (prevUserIdRef.current !== ownerId) return
+              if (rpcError) {
+                countedEarlyIdsRef.current.delete(cardId)
+                console.error('Failed to record early completion:', rpcError)
+                return
+              }
+              if (typeof nextCount === 'number') {
+                setEarlyCompletionsCount(nextCount)
+              }
+            })
           }
-          if (typeof nextCount === 'number') {
-            setEarlyCompletionsCount(nextCount)
-          }
-        })
-      }
-    }
+        }
 
-    setColumns((previousColumns) =>
-      previousColumns.map((col) => {
-        if (col.id !== columnId) return col
-        return {
-          ...col,
-          cards: col.cards.map((c) => {
-            if (c.id !== cardId) return c
+        const applyCardPatch = (cols: Column[]): Column[] =>
+          cols.map((col) => {
+            if (!col.cards.some((c) => c.id === cardId)) return col
             return {
-              ...c,
-              title: newTitle,
-              classification: newClassification,
-              description: newDescription,
-              due: newDue,
-              progress: newProgress,
+              ...col,
+              cards: col.cards.map((c) =>
+                c.id !== cardId
+                  ? c
+                  : {
+                      ...c,
+                      title: newTitle,
+                      classification: newClassification,
+                      description: newDescription,
+                      due: newDue,
+                      progress: newProgress,
+                    },
+              ),
             }
-          }),
+          })
+
+        // Update ref synchronously so the next queued edit for this card sees these values
+        columnsRef.current = applyCardPatch(columnsRef.current)
+        setColumns(applyCardPatch)
+      }
+
+      const nextPromise = prevPromise.then(run, run)
+      cardUpdateQueuesRef.current.set(cardId, nextPromise)
+      void nextPromise.finally(() => {
+        if (cardUpdateQueuesRef.current.get(cardId) === nextPromise) {
+          cardUpdateQueuesRef.current.delete(cardId)
         }
       })
-    )
-  }, [user])
+      return nextPromise
+    },
+    [user],
+  )
 
   const updateWipLimit = useCallback(
     async (columnId: string, wipLimit: number | undefined, silentToast = false) => {
       if (!user) return
+      const ownerId = user.id
       const targetCol = columnsRef.current.find((c) => c.id === columnId)
       if (!targetCol) return
-      const prevLimit = targetCol.wipLimit
-      if (prevLimit === wipLimit) return
+      const normalizedPrev =
+        targetCol.wipLimit !== undefined && targetCol.wipLimit > 0 ? targetCol.wipLimit : undefined
+      const normalizedNext = wipLimit !== undefined && wipLimit > 0 ? wipLimit : undefined
+      if (normalizedPrev === normalizedNext) return
 
       setColumns((previousColumns) =>
         previousColumns.map((column) =>
-          column.id === columnId ? { ...column, wipLimit } : column,
+          column.id === columnId ? { ...column, wipLimit: normalizedNext } : column,
         ),
       )
 
       const { error } = await supabase
         .from('columns')
-        .update({ wip_limit: wipLimit !== undefined ? wipLimit : null })
+        .update({ wip_limit: normalizedNext ?? null })
         .eq('id', columnId)
-        .eq('owner_id', user.id)
+        .eq('owner_id', ownerId)
+
+      if (prevUserIdRef.current !== ownerId) return
 
       if (error) {
         setColumns((previousColumns) =>
           previousColumns.map((column) =>
-            column.id === columnId ? { ...column, wipLimit: prevLimit } : column,
+            column.id === columnId ? { ...column, wipLimit: normalizedPrev } : column,
           ),
         )
         setBoardError(getFriendlyAppError(error, 'update_wip'))
@@ -2465,12 +2562,12 @@ function App() {
       }
 
       if (!silentToast) {
-        const nextLabel = wipLimit !== undefined && wipLimit > 0 ? String(wipLimit) : 'None'
+        const nextLabel = normalizedNext !== undefined ? String(normalizedNext) : 'None'
         showToastWithTimeout({
           visible: true,
           message: `WIP limit set to ${nextLabel}`,
           actionType: 'update_wip',
-          data: { columnId, prevWipLimit: prevLimit },
+          data: { columnId, prevWipLimit: normalizedPrev },
         })
       }
     },
@@ -2629,6 +2726,7 @@ function App() {
         .eq('owner_id', ownerId)
 
       if (error) {
+        if (prevUserIdRef.current !== ownerId) return
         setBoardError(getFriendlyAppError(error, 'delete_column'))
         setColumns((previousColumns) => {
           if (previousColumns.some((c) => c.id === snapshotCol.id)) return previousColumns
@@ -2837,14 +2935,42 @@ function App() {
       })
     } else if (undoToast.actionType === 'add_column' && user) {
       const { columnId } = undoToast.data
+      const ownerId = user.id
+      const colIndex = columnsRef.current.findIndex((c) => c.id === columnId)
+      const targetCol = colIndex >= 0 ? columnsRef.current[colIndex] : undefined
+      if (!targetCol) {
+        setUndoToast(null)
+        return
+      }
+      if (targetCol.cards.length > 0) {
+        showToastWithTimeout({
+          visible: true,
+          message: `Kept lane "${targetCol.title}" because it already has ${targetCol.cards.length} ${targetCol.cards.length === 1 ? 'card' : 'cards'}.`,
+          actionType: 'info',
+        }, 4500)
+        return
+      }
+
+      const snapshotCol: Column = {
+        ...targetCol,
+        cards: targetCol.cards.map((c) => ({ ...c })),
+      }
+
       setColumns((previousColumns) => previousColumns.filter((c) => c.id !== columnId))
       const { error } = await supabase
         .from('columns')
         .delete()
         .eq('id', columnId)
-        .eq('owner_id', user.id)
+        .eq('owner_id', ownerId)
       if (error) {
+        if (prevUserIdRef.current !== ownerId) return
         setBoardError(getFriendlyAppError(error, 'delete_column'))
+        setColumns((previousColumns) => {
+          if (previousColumns.some((c) => c.id === snapshotCol.id)) return previousColumns
+          const next = [...previousColumns]
+          next.splice(Math.min(colIndex, next.length), 0, snapshotCol)
+          return next
+        })
       }
     } else if (undoToast.actionType === 'rename_column') {
       await renameColumn(undoToast.data.columnId, undoToast.data.prevTitle, true)

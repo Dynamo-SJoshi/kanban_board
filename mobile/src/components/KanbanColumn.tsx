@@ -1,6 +1,7 @@
-import { memo, useEffect, useRef, useState } from 'react'
+import { memo, useEffect, useRef, useState, type ComponentRef } from 'react'
 import { Pressable, StyleSheet, Text, TextInput, View } from 'react-native'
-import { Plus, X } from 'lucide-react-native'
+import Plus from 'lucide-react-native/icons/plus'
+import X from 'lucide-react-native/icons/x'
 import type { Card, CardUpdateInput, Classification, Column } from '../types/kanban'
 import { getAccentHex, type ThemeColors } from '../theme'
 import { KanbanCard } from './KanbanCard'
@@ -51,6 +52,7 @@ export const KanbanColumn = memo(function KanbanColumn({
   const isSavingCardRef = useRef(false)
   const isCommittingTitleRef = useRef(false)
   const isCommittingWipRef = useRef(false)
+  const classificationInputRef = useRef<ComponentRef<typeof TextInput>>(null)
 
   const [isEditingWip, setIsEditingWip] = useState(false)
   const [wipInput, setWipInput] = useState(
@@ -313,7 +315,8 @@ export const KanbanColumn = memo(function KanbanColumn({
             autoFocus={isAddingCard}
             value={newCardTitle}
             onChangeText={(text) => onUpdateNewCardTitle(column.id, text)}
-            onSubmitEditing={handleSaveCard}
+            onSubmitEditing={() => classificationInputRef.current?.focus()}
+            submitBehavior="submit"
             placeholder="Add a new card title..."
             placeholderTextColor={theme.textSubtle}
             returnKeyType="next"
@@ -327,6 +330,7 @@ export const KanbanColumn = memo(function KanbanColumn({
             ]}
           />
           <TextInput
+            ref={classificationInputRef}
             value={newCardClassification}
             onChangeText={(text) => onUpdateNewCardClassification(column.id, text)}
             onSubmitEditing={handleSaveCard}

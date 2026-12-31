@@ -1,6 +1,6 @@
 import { Platform } from 'react-native'
 import AsyncStorage from '@react-native-async-storage/async-storage'
-import { requireOptionalNativeModule } from 'expo'
+import FocusGuardModule, { type FocusGuardNativeModule } from '../../modules/focus-guard'
 import { isCardDone, parseLocalDate } from '../theme'
 import type { Card, Column } from '../types/kanban'
 import { enqueueOutboxOp } from './offlineStore'
@@ -78,33 +78,9 @@ export type DrainActionsResult = {
   hadMutations: boolean
 }
 
-type FocusGuardNativeModule = {
-  isAvailable(): boolean
-  getPermissionStatus(): Promise<Partial<PermissionStatus>> | Partial<PermissionStatus>
-  openPermissionSettings(target: PermissionTarget): Promise<boolean> | boolean
-  listInstalledApps(): Promise<unknown[]> | unknown[]
-  getAppIcon(packageName: string): Promise<string | null> | string | null
-  syncStateSnapshot(snapshotJson: string): Promise<boolean> | boolean
-  getPendingNotificationActions(): Promise<string> | string
-  clearPendingNotificationActions(actionIds: string[]): Promise<boolean> | boolean
-  getLocalBypassLog(): Promise<string> | string
-  clearLocalBypassLog(): Promise<boolean> | boolean
-  getActivePass(): Promise<string | null> | string | null
-  openTestBlocker(): Promise<boolean> | boolean
-}
-
-let cachedNativeModule: FocusGuardNativeModule | null | undefined
-
 function getNativeModule(): FocusGuardNativeModule | null {
   if (Platform.OS !== 'android') return null
-  if (cachedNativeModule !== undefined) return cachedNativeModule
-  try {
-    const mod = requireOptionalNativeModule<FocusGuardNativeModule>('FocusGuard')
-    cachedNativeModule = mod ?? null
-  } catch {
-    cachedNativeModule = null
-  }
-  return cachedNativeModule
+  return FocusGuardModule ?? null
 }
 
 // Serialize local AsyncStorage read-modify-write operations so concurrent
@@ -127,6 +103,62 @@ let drainChain: Promise<DrainActionsResult> = Promise.resolve({
   overrides: { snoozes: {}, cancelled: {} },
   hadMutations: false,
 })
+
+// Generic AsyncStorage record helpers (avoids duplicated JSON load/save boilerplate).
+async function loadRecordMap<T>(
+  key: string,
+  parseValue: (value: unknown) => T | undefined,
+): Promise<Record<string, T>> {
+  try {
+    const raw = await AsyncStorage.getItem(key)
+    if (!raw) return {}
+    const parsed: unknown = JSON.parse(raw)
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {}
+    const out: Record<string, T> = {}
+    for (const [entryKey, entryVal] of Object.entries(parsed as Record<string, unknown>)) {
+      const normalized = parseValue(entryVal)
+      if (normalized !== undefined) {
+        out[entryKey] = normalized
+      }
+    }
+    return out
+  } catch {
+    return {}
+  }
+}
+
+async function saveRecordMap<T>(key: string, map: Record<string, T>): Promise<void> {
+  if (Object.keys(map).length === 0) {
+    await AsyncStorage.removeItem(key)
+    return
+  }
+  await AsyncStorage.setItem(key, JSON.stringify(map))
+}
+
+function dueTimesKey(userId: string): string {
+  return `${LOCAL_DUE_TIMES_PREFIX}${userId}`
+}
+
+function snoozesKey(userId: string): string {
+  return `${LOCAL_SNOOZES_PREFIX}${userId}`
+}
+
+function cancelledKey(userId: string): string {
+  return `${LOCAL_CANCELLED_PREFIX}${userId}`
+}
+
+function parseDueTimeValue(value: unknown): string | undefined {
+  return typeof value === 'string' && isValidTimeHHMM(value) ? value.trim() : undefined
+}
+
+function makeSnoozeValueParser(nowMs: number): (value: unknown) => number | undefined {
+  return (value: unknown) =>
+    typeof value === 'number' && Number.isFinite(value) && value > nowMs ? value : undefined
+}
+
+function parseCancelledValue(value: unknown): boolean | undefined {
+  return value === true ? true : undefined
+}
 
 export function isFocusGuardNativeAvailable(): boolean {
   const native = getNativeModule()
@@ -169,35 +201,9 @@ export async function saveFocusGuardConfig(config: FocusGuardConfig): Promise<Fo
   return normalized
 }
 
-export async function loadLocalDueTimes(userId: string): Promise<Record<string, string>> {
-  if (!userId) return {}
-  try {
-    const raw = await AsyncStorage.getItem(`${LOCAL_DUE_TIMES_PREFIX}${userId}`)
-    if (!raw) return {}
-    const parsed: unknown = JSON.parse(raw)
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {}
-    const out: Record<string, string> = {}
-    for (const [cardId, value] of Object.entries(parsed as Record<string, unknown>)) {
-      if (typeof value === 'string' && isValidTimeHHMM(value)) {
-        out[cardId] = value.trim()
-      }
-    }
-    return out
-  } catch {
-    return {}
-  }
-}
-
-async function saveLocalDueTimesRaw(
-  userId: string,
-  map: Record<string, string>,
-): Promise<void> {
-  const key = `${LOCAL_DUE_TIMES_PREFIX}${userId}`
-  if (Object.keys(map).length === 0) {
-    await AsyncStorage.removeItem(key)
-    return
-  }
-  await AsyncStorage.setItem(key, JSON.stringify(map))
+export function loadLocalDueTimes(userId: string): Promise<Record<string, string>> {
+  if (!userId) return Promise.resolve({})
+  return loadRecordMap(dueTimesKey(userId), parseDueTimeValue)
 }
 
 export function setLocalDueTime(
@@ -214,7 +220,7 @@ export function setLocalDueTime(
     } else {
       current[cardId] = trimmed
     }
-    await saveLocalDueTimesRaw(userId, current)
+    await saveRecordMap(dueTimesKey(userId), current)
     return current
   })
 }
@@ -239,7 +245,7 @@ export function pruneLocalDueTimes(
       }
     }
     if (changed) {
-      await saveLocalDueTimesRaw(userId, next)
+      await saveRecordMap(dueTimesKey(userId), next)
     }
     return next
   })
@@ -247,59 +253,12 @@ export function pruneLocalDueTimes(
 
 async function loadSnoozesMap(userId: string): Promise<Record<string, number>> {
   if (!userId) return {}
-  try {
-    const raw = await AsyncStorage.getItem(`${LOCAL_SNOOZES_PREFIX}${userId}`)
-    if (!raw) return {}
-    const parsed: unknown = JSON.parse(raw)
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {}
-    const nowMs = Date.now()
-    const out: Record<string, number> = {}
-    for (const [cardId, value] of Object.entries(parsed as Record<string, unknown>)) {
-      if (typeof value === 'number' && Number.isFinite(value) && value > nowMs) {
-        out[cardId] = value
-      }
-    }
-    return out
-  } catch {
-    return {}
-  }
-}
-
-async function saveSnoozesMap(userId: string, map: Record<string, number>): Promise<void> {
-  const key = `${LOCAL_SNOOZES_PREFIX}${userId}`
-  if (Object.keys(map).length === 0) {
-    await AsyncStorage.removeItem(key)
-    return
-  }
-  await AsyncStorage.setItem(key, JSON.stringify(map))
+  return loadRecordMap(snoozesKey(userId), makeSnoozeValueParser(Date.now()))
 }
 
 async function loadCancelledMap(userId: string): Promise<Record<string, boolean>> {
   if (!userId) return {}
-  try {
-    const raw = await AsyncStorage.getItem(`${LOCAL_CANCELLED_PREFIX}${userId}`)
-    if (!raw) return {}
-    const parsed: unknown = JSON.parse(raw)
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {}
-    const out: Record<string, boolean> = {}
-    for (const [cardId, value] of Object.entries(parsed as Record<string, unknown>)) {
-      if (value === true) {
-        out[cardId] = true
-      }
-    }
-    return out
-  } catch {
-    return {}
-  }
-}
-
-async function saveCancelledMap(userId: string, map: Record<string, boolean>): Promise<void> {
-  const key = `${LOCAL_CANCELLED_PREFIX}${userId}`
-  if (Object.keys(map).length === 0) {
-    await AsyncStorage.removeItem(key)
-    return
-  }
-  await AsyncStorage.setItem(key, JSON.stringify(map))
+  return loadRecordMap(cancelledKey(userId), parseCancelledValue)
 }
 
 export async function loadLocalTaskOverrides(userId: string): Promise<LocalTaskOverrides> {
@@ -311,11 +270,95 @@ export async function loadLocalTaskOverrides(userId: string): Promise<LocalTaskO
   return { snoozes, cancelled }
 }
 
+function migrateKeysInRecord<T>(
+  record: Record<string, T>,
+  idMap: Record<string, string>,
+): { next: Record<string, T>; changed: boolean } {
+  let changed = false
+  const next: Record<string, T> = { ...record }
+  for (const [tempId, realId] of Object.entries(idMap)) {
+    if (!realId || tempId === realId) continue
+    if (Object.prototype.hasOwnProperty.call(next, tempId)) {
+      // Preserve an existing realId entry if both exist (newer server-synced state wins).
+      if (!Object.prototype.hasOwnProperty.call(next, realId)) {
+        next[realId] = next[tempId]
+      }
+      delete next[tempId]
+      changed = true
+    }
+  }
+  return { next, changed }
+}
+
+/**
+ * Rewrites local Focus Guard keys (`localDueTimes`, `snoozes`, `cancelled`) when
+ * offline-created temp card IDs are mapped to real Supabase UUIDs after sync.
+ */
+export function migrateLocalFocusIds(
+  userId: string,
+  idMap: Record<string, string>,
+): Promise<{ localDueTimes: Record<string, string>; overrides: LocalTaskOverrides }> {
+  if (!userId || Object.keys(idMap).length === 0) {
+    return Promise.all([loadLocalDueTimes(userId), loadLocalTaskOverrides(userId)]).then(
+      ([localDueTimes, overrides]) => ({ localDueTimes, overrides }),
+    )
+  }
+
+  return withLocalStorageLock(async () => {
+    const [dueTimes, snoozes, cancelled] = await Promise.all([
+      loadLocalDueTimes(userId),
+      loadSnoozesMap(userId),
+      loadCancelledMap(userId),
+    ])
+
+    const dueMigrated = migrateKeysInRecord(dueTimes, idMap)
+    const snoozeMigrated = migrateKeysInRecord(snoozes, idMap)
+    const cancelMigrated = migrateKeysInRecord(cancelled, idMap)
+
+    if (dueMigrated.changed) await saveRecordMap(dueTimesKey(userId), dueMigrated.next)
+    if (snoozeMigrated.changed) await saveRecordMap(snoozesKey(userId), snoozeMigrated.next)
+    if (cancelMigrated.changed) await saveRecordMap(cancelledKey(userId), cancelMigrated.next)
+
+    return {
+      localDueTimes: dueMigrated.next,
+      overrides: {
+        snoozes: snoozeMigrated.next,
+        cancelled: cancelMigrated.next,
+      },
+    }
+  })
+}
+
+/**
+ * Pushes a disabled empty snapshot to the native Android module on sign-out or
+ * user swap so the previous user's alarms, blocks, and task titles stop right
+ * away. Leaves the device-level Focus Guard config in AsyncStorage intact.
+ */
+export async function clearNativeFocusGuardOnSignOut(): Promise<boolean> {
+  const native = getNativeModule()
+  if (!native) return false
+  try {
+    const emptySnapshot: NativeFocusSnapshot = {
+      version: 1,
+      userId: '',
+      enabled: false,
+      blockedPackages: [],
+      allowedPackages: [],
+      timers: { ...DEFAULT_FOCUS_TIMERS },
+      tasks: [],
+      updatedAtMs: Date.now(),
+    }
+    return (await native.syncStateSnapshot(JSON.stringify(emptySnapshot))) === true
+  } catch {
+    return false
+  }
+}
+
 export async function getPermissionStatus(): Promise<PermissionStatus> {
   const native = getNativeModule()
   if (!native) return { ...EMPTY_PERMISSIONS }
   try {
-    const raw = await Promise.resolve(native.getPermissionStatus())
+    const raw = await native.getPermissionStatus()
     return {
       accessibilityEnabled: raw?.accessibilityEnabled === true,
       usageStatsEnabled: raw?.usageStatsEnabled === true,
@@ -333,7 +376,7 @@ export async function openPermissionSettings(target: PermissionTarget): Promise<
   const native = getNativeModule()
   if (!native) return false
   try {
-    return (await Promise.resolve(native.openPermissionSettings(target))) === true
+    return (await native.openPermissionSettings(target)) === true
   } catch {
     return false
   }
@@ -357,7 +400,7 @@ export async function listInstalledApps(): Promise<InstalledAppInfo[]> {
   const native = getNativeModule()
   if (!native) return []
   try {
-    const raw = await Promise.resolve(native.listInstalledApps())
+    const raw = await native.listInstalledApps()
     if (!Array.isArray(raw)) return []
     const apps: InstalledAppInfo[] = []
     for (const item of raw) {
@@ -374,7 +417,7 @@ export async function getAppIcon(packageName: string): Promise<string | null> {
   const native = getNativeModule()
   if (!native || !packageName) return null
   try {
-    const result = await Promise.resolve(native.getAppIcon(packageName))
+    const result = await native.getAppIcon(packageName)
     return typeof result === 'string' && result.startsWith('data:image/') ? result : null
   } catch {
     return null
@@ -390,14 +433,23 @@ function parseActivePass(raw: string | null): ActivePassInfo | null {
     const expiresAtMs = typeof rec.expiresAtMs === 'number' ? rec.expiresAtMs : NaN
     const startedAtMs = typeof rec.startedAtMs === 'number' ? rec.startedAtMs : Date.now()
     if (!Number.isFinite(expiresAtMs) || expiresAtMs <= Date.now()) return null
+    const packageName = typeof rec.packageName === 'string' ? rec.packageName : ''
+    const appLabel =
+      typeof rec.appLabel === 'string' && rec.appLabel.trim()
+        ? rec.appLabel.trim()
+        : packageName || 'App'
+    const durationMinutes =
+      typeof rec.durationMinutes === 'number' && Number.isFinite(rec.durationMinutes)
+        ? rec.durationMinutes
+        : Math.max(1, Math.round((expiresAtMs - startedAtMs) / 60_000))
+
     return {
-      packageName: typeof rec.packageName === 'string' ? rec.packageName : undefined,
-      appLabel: typeof rec.appLabel === 'string' ? rec.appLabel : undefined,
+      packageName,
+      appLabel,
       reason: typeof rec.reason === 'string' ? rec.reason : 'Urgent pass',
       startedAtMs,
       expiresAtMs,
-      durationMinutes:
-        typeof rec.durationMinutes === 'number' ? rec.durationMinutes : undefined,
+      durationMinutes,
     }
   } catch {
     return null
@@ -408,7 +460,7 @@ export async function getActivePass(): Promise<ActivePassInfo | null> {
   const native = getNativeModule()
   if (!native) return null
   try {
-    const raw = await Promise.resolve(native.getActivePass())
+    const raw = await native.getActivePass()
     return parseActivePass(raw)
   } catch {
     return null
@@ -447,7 +499,7 @@ export async function getLocalBypassLog(): Promise<BypassLogEntry[]> {
   const native = getNativeModule()
   if (!native) return []
   try {
-    const raw = await Promise.resolve(native.getLocalBypassLog())
+    const raw = await native.getLocalBypassLog()
     if (!raw) return []
     const parsed: unknown = JSON.parse(raw)
     if (!Array.isArray(parsed)) return []
@@ -466,7 +518,7 @@ export async function clearLocalBypassLog(): Promise<boolean> {
   const native = getNativeModule()
   if (!native) return false
   try {
-    return (await Promise.resolve(native.clearLocalBypassLog())) === true
+    return (await native.clearLocalBypassLog()) === true
   } catch {
     return false
   }
@@ -476,7 +528,7 @@ export async function openTestBlocker(): Promise<boolean> {
   const native = getNativeModule()
   if (!native) return false
   try {
-    return (await Promise.resolve(native.openTestBlocker())) === true
+    return (await native.openTestBlocker()) === true
   } catch {
     return false
   }
@@ -507,6 +559,7 @@ function buildNativeSnapshot(
           : undefined
       const cancelledLocally = overrides.cancelled[card.id] === true ? true : undefined
 
+      // Intentionally omit `description` to keep native snapshot well under 64 KB.
       tasks.push({
         id: card.id,
         title: card.title,
@@ -514,7 +567,6 @@ function buildNativeSnapshot(
         dueDate: card.due,
         dueTime,
         progress: card.progress ?? 'Yet to be started',
-        description: card.description,
         classification: card.classification,
         ...(activeSnooze !== undefined ? { snoozedUntilMs: activeSnooze } : {}),
         ...(cancelledLocally ? { cancelledLocally: true } : {}),
@@ -546,7 +598,7 @@ export async function syncFocusGuardSnapshot(input: SyncSnapshotInput): Promise<
       input.localDueTimes,
       overrides,
     )
-    return (await Promise.resolve(native.syncStateSnapshot(JSON.stringify(snapshot)))) === true
+    return (await native.syncStateSnapshot(JSON.stringify(snapshot))) === true
   } catch {
     return false
   }
@@ -602,8 +654,8 @@ async function drainNativeNotificationActionsInternal(
   columns: readonly Column[],
   onEarlyCompletion?: (cardId: string) => void,
 ): Promise<DrainActionsResult> {
-  const localDueTimes = await loadLocalDueTimes(userId)
-  const overrides = await loadLocalTaskOverrides(userId)
+  const initialDueTimes = await loadLocalDueTimes(userId)
+  const initialOverrides = await loadLocalTaskOverrides(userId)
 
   const native = getNativeModule()
   if (!native || !userId) {
@@ -611,22 +663,22 @@ async function drainNativeNotificationActionsInternal(
       appliedCount: 0,
       processedIds: [],
       earlyCompletedCardIds: [],
-      localDueTimes,
-      overrides,
+      localDueTimes: initialDueTimes,
+      overrides: initialOverrides,
       hadMutations: false,
     }
   }
 
-  let parsedActions: PendingNativeAction[] = []
+  const parsedActions: PendingNativeAction[] = []
   try {
-    const raw = await Promise.resolve(native.getPendingNotificationActions())
+    const raw = await native.getPendingNotificationActions()
     if (!raw) {
       return {
         appliedCount: 0,
         processedIds: [],
         earlyCompletedCardIds: [],
-        localDueTimes,
-        overrides,
+        localDueTimes: initialDueTimes,
+        overrides: initialOverrides,
         hadMutations: false,
       }
     }
@@ -636,8 +688,8 @@ async function drainNativeNotificationActionsInternal(
         appliedCount: 0,
         processedIds: [],
         earlyCompletedCardIds: [],
-        localDueTimes,
-        overrides,
+        localDueTimes: initialDueTimes,
+        overrides: initialOverrides,
         hadMutations: false,
       }
     }
@@ -650,8 +702,8 @@ async function drainNativeNotificationActionsInternal(
       appliedCount: 0,
       processedIds: [],
       earlyCompletedCardIds: [],
-      localDueTimes,
-      overrides,
+      localDueTimes: initialDueTimes,
+      overrides: initialOverrides,
       hadMutations: false,
     }
   }
@@ -666,21 +718,18 @@ async function drainNativeNotificationActionsInternal(
       appliedCount: 0,
       processedIds: [],
       earlyCompletedCardIds: [],
-      localDueTimes,
-      overrides,
+      localDueTimes: initialDueTimes,
+      overrides: initialOverrides,
       hadMutations: false,
     }
   }
 
-  const nextDueTimes: Record<string, string> = { ...localDueTimes }
-  const nextSnoozes: Record<string, number> = { ...overrides.snoozes }
-  const nextCancelled: Record<string, boolean> = { ...overrides.cancelled }
+  // Track ONLY touched keys so concurrent UI updates to unrelated cards are never overwritten.
+  const touchedDueTimes = new Map<string, string>()
+  const touchedSnoozes = new Map<string, number | null>()
+  const touchedCancelled = new Map<string, boolean | null>()
   const processedIds: string[] = []
   const earlyCompletedCardIds: string[] = []
-
-  let dueTimesDirty = false
-  let snoozesDirty = false
-  let cancelledDirty = false
   let hadMutations = false
 
   for (const action of userActions) {
@@ -705,21 +754,17 @@ async function drainNativeNotificationActionsInternal(
           hadMutations = true
 
           if (newProgress === 'Done') {
-            if (nextSnoozes[action.cardId] !== undefined) {
-              delete nextSnoozes[action.cardId]
-              snoozesDirty = true
-            }
-            if (nextCancelled[action.cardId] !== undefined) {
-              delete nextCancelled[action.cardId]
-              cancelledDirty = true
-            }
+            touchedSnoozes.set(action.cardId, null)
+            touchedCancelled.set(action.cardId, null)
 
+            const effectiveDueTime =
+              touchedDueTimes.get(action.cardId) ?? initialDueTimes[action.cardId]
             const wasBeforeTarget =
               typeof action.wasBeforeTarget === 'boolean'
                 ? action.wasBeforeTarget
                 : isTaskCompletedBeforeTarget(
                     card?.due,
-                    nextDueTimes[action.cardId],
+                    effectiveDueTime,
                     action.createdAtMs,
                   )
 
@@ -739,8 +784,7 @@ async function drainNativeNotificationActionsInternal(
 
         case 'postpone': {
           if (action.newDueTime && isValidTimeHHMM(action.newDueTime)) {
-            nextDueTimes[action.cardId] = action.newDueTime.trim()
-            dueTimesDirty = true
+            touchedDueTimes.set(action.cardId, action.newDueTime.trim())
           }
           // Only standard v1 `due` (YYYY-MM-DD) is sent to Supabase; `dueTime` stays strictly local.
           if (
@@ -755,14 +799,8 @@ async function drainNativeNotificationActionsInternal(
             })
             hadMutations = true
           }
-          if (nextSnoozes[action.cardId] !== undefined) {
-            delete nextSnoozes[action.cardId]
-            snoozesDirty = true
-          }
-          if (nextCancelled[action.cardId] !== undefined) {
-            delete nextCancelled[action.cardId]
-            cancelledDirty = true
-          }
+          touchedSnoozes.set(action.cardId, null)
+          touchedCancelled.set(action.cardId, null)
           processedIds.push(action.id)
           break
         }
@@ -772,20 +810,15 @@ async function drainNativeNotificationActionsInternal(
           // the card stays honestly open/visible on the board (never falsely
           // marked Done or boosting completed/early-completion stats), while
           // Focus Guard stops blocking apps on account of it.
-          nextCancelled[action.cardId] = true
-          cancelledDirty = true
-          if (nextSnoozes[action.cardId] !== undefined) {
-            delete nextSnoozes[action.cardId]
-            snoozesDirty = true
-          }
+          touchedCancelled.set(action.cardId, true)
+          touchedSnoozes.set(action.cardId, null)
           processedIds.push(action.id)
           break
         }
 
         case 'snooze': {
           if (typeof action.snoozeUntilMs === 'number' && action.snoozeUntilMs > 0) {
-            nextSnoozes[action.cardId] = action.snoozeUntilMs
-            snoozesDirty = true
+            touchedSnoozes.set(action.cardId, action.snoozeUntilMs)
           }
           processedIds.push(action.id)
           break
@@ -796,18 +829,62 @@ async function drainNativeNotificationActionsInternal(
     }
   }
 
-  // Persist local metadata updates before clearing processed native actions.
-  if (dueTimesDirty || snoozesDirty || cancelledDirty) {
-    await withLocalStorageLock(async () => {
-      if (dueTimesDirty) await saveLocalDueTimesRaw(userId, nextDueTimes)
-      if (snoozesDirty) await saveSnoozesMap(userId, nextSnoozes)
-      if (cancelledDirty) await saveCancelledMap(userId, nextCancelled)
-    })
-  }
+  // Merge ONLY touched keys into live AsyncStorage under lock before clearing native queue.
+  const merged = await withLocalStorageLock(async () => {
+    const liveDueTimes = await loadLocalDueTimes(userId)
+    const liveSnoozes = await loadSnoozesMap(userId)
+    const liveCancelled = await loadCancelledMap(userId)
+
+    let dueDirty = false
+    for (const [cardId, time] of touchedDueTimes.entries()) {
+      if (liveDueTimes[cardId] !== time) {
+        liveDueTimes[cardId] = time
+        dueDirty = true
+      }
+    }
+
+    let snoozeDirty = false
+    for (const [cardId, value] of touchedSnoozes.entries()) {
+      if (value === null) {
+        if (liveSnoozes[cardId] !== undefined) {
+          delete liveSnoozes[cardId]
+          snoozeDirty = true
+        }
+      } else if (liveSnoozes[cardId] !== value) {
+        liveSnoozes[cardId] = value
+        snoozeDirty = true
+      }
+    }
+
+    let cancelDirty = false
+    for (const [cardId, value] of touchedCancelled.entries()) {
+      if (value === null) {
+        if (liveCancelled[cardId] !== undefined) {
+          delete liveCancelled[cardId]
+          cancelDirty = true
+        }
+      } else if (liveCancelled[cardId] !== value) {
+        liveCancelled[cardId] = value
+        cancelDirty = true
+      }
+    }
+
+    if (dueDirty) await saveRecordMap(dueTimesKey(userId), liveDueTimes)
+    if (snoozeDirty) await saveRecordMap(snoozesKey(userId), liveSnoozes)
+    if (cancelDirty) await saveRecordMap(cancelledKey(userId), liveCancelled)
+
+    return {
+      localDueTimes: liveDueTimes,
+      overrides: {
+        snoozes: liveSnoozes,
+        cancelled: liveCancelled,
+      },
+    }
+  })
 
   if (processedIds.length > 0) {
     try {
-      await Promise.resolve(native.clearPendingNotificationActions(processedIds))
+      await native.clearPendingNotificationActions(processedIds)
     } catch {
       // Non-fatal: outbox ops and local overrides are already compacted/idempotent.
     }
@@ -817,11 +894,8 @@ async function drainNativeNotificationActionsInternal(
     appliedCount: processedIds.length,
     processedIds,
     earlyCompletedCardIds,
-    localDueTimes: nextDueTimes,
-    overrides: {
-      snoozes: nextSnoozes,
-      cancelled: nextCancelled,
-    },
+    localDueTimes: merged.localDueTimes,
+    overrides: merged.overrides,
     hadMutations,
   }
 }

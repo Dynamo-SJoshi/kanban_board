@@ -1,12 +1,7 @@
 import { parseLocalDate } from '../theme'
+import { PROGRESS_OPTIONS } from '../types/kanban'
 
-export const PROGRESS_STEPS = [
-  'Yet to be started',
-  '1/4',
-  '1/2',
-  '3/4',
-  'Done',
-] as const
+export const PROGRESS_STEPS = PROGRESS_OPTIONS
 
 export type ProgressStep = (typeof PROGRESS_STEPS)[number]
 
@@ -51,6 +46,7 @@ export const DEFAULT_FOCUS_GUARD_CONFIG: FocusGuardConfig = {
   timers: { ...DEFAULT_FOCUS_TIMERS },
 }
 
+// Intentionally omits card `description` so the local native snapshot stays tiny (< 64 KB).
 export type NativeFocusTask = {
   id: string
   title: string
@@ -58,7 +54,6 @@ export type NativeFocusTask = {
   dueDate: string
   dueTime: string
   progress: string
-  description?: string
   classification: string
   snoozedUntilMs?: number
   cancelledLocally?: boolean
@@ -135,12 +130,12 @@ export type PermissionTarget =
   | 'app_details'
 
 export type ActivePassInfo = {
-  packageName?: string
-  appLabel?: string
+  packageName: string
+  appLabel: string
   reason: string
   startedAtMs: number
   expiresAtMs: number
-  durationMinutes?: number
+  durationMinutes: number
 }
 
 export type TaskLockTimes = {
@@ -270,7 +265,7 @@ function parseDueDateTimeMs(dueDate?: string, dueTime?: string): number | null {
   if (!match) return null
   const hours = Number(match[1])
   const minutes = Number(match[2])
-  return new Date(
+  const dt = new Date(
     date.getFullYear(),
     date.getMonth(),
     date.getDate(),
@@ -278,7 +273,10 @@ function parseDueDateTimeMs(dueDate?: string, dueTime?: string): number | null {
     minutes,
     0,
     0,
-  ).getTime()
+  )
+  // Guard against DST spring-forward gaps shifting the resolved hour/minute.
+  if (dt.getHours() !== hours || dt.getMinutes() !== minutes) return null
+  return dt.getTime()
 }
 
 export function getTaskLockTimes(

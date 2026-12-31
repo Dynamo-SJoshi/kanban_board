@@ -7,12 +7,15 @@ import {
   type ColumnRow,
 } from '../types/kanban'
 import {
+  isStorageQuotaError,
   isTempId,
   loadOutbox,
   loadTempIdMap,
-  replaceOutbox,
+  makeClientUuid,
+  removeOutboxOpById,
   rewriteTempIdInOutbox,
   saveTempIdMap,
+  updateOutboxOpById,
   type OutboxOp,
 } from './offlineStore'
 
@@ -50,6 +53,11 @@ function extractErrorInfo(error: unknown): { message: string; code?: string; sta
   }
 }
 
+function isTempPendingError(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false
+  return (error as { isTempPending?: unknown }).isTempPending === true
+}
+
 export function isNetworkLikeError(error: unknown): boolean {
   const { message, code, status } = extractErrorInfo(error)
   const lower = message.toLowerCase()
@@ -83,9 +91,50 @@ export async function isDeviceOnline(): Promise<boolean> {
   }
 }
 
+function getMissingParentTempId(
+  op: OutboxOp,
+  liveOps: readonly OutboxOp[],
+  droppedTempIds: ReadonlySet<string>,
+): string | null {
+  const hasProducer = (tempId: string): boolean =>
+    !droppedTempIds.has(tempId) &&
+    liveOps.some(
+      (candidate) =>
+        (candidate.type === 'add_column' || candidate.type === 'add_card') &&
+        candidate.tempId === tempId,
+    )
+
+  switch (op.type) {
+    case 'rename_column':
+    case 'update_wip':
+    case 'add_card':
+      return isTempId(op.columnId) && !hasProducer(op.columnId) ? op.columnId : null
+    case 'update_card':
+    case 'record_early_completion':
+      return isTempId(op.cardId) && !hasProducer(op.cardId) ? op.cardId : null
+    default:
+      return null
+  }
+}
+
+async function ensureClientIdForInsert(userId: string, op: OutboxOp): Promise<string | undefined> {
+  if (op.type !== 'add_column' && op.type !== 'add_card') return undefined
+  if (op.clientId) return op.clientId
+  const generated = makeClientUuid()
+  // Persist the generated UUID before the network request so any OS kill or
+  // retry sends the exact same primary key (idempotent insert).
+  await updateOutboxOpById(userId, op.id, (existing) =>
+    existing.type === 'add_column' || existing.type === 'add_card'
+      ? { ...existing, clientId: generated }
+      : existing,
+  )
+  return generated
+}
+
 async function executeSingleOp(
   op: OutboxOp,
   userId: string,
+  clientId?: string,
 ): Promise<{
   mapped?: { tempId: string; realId: string }
   earlyCount?: number
@@ -93,9 +142,11 @@ async function executeSingleOp(
 }> {
   switch (op.type) {
     case 'add_column': {
+      const insertId = clientId ?? op.clientId ?? makeClientUuid()
       const { data, error } = await supabase
         .from('columns')
         .insert({
+          id: insertId,
           board_id: op.boardId,
           owner_id: userId,
           title: op.title,
@@ -105,13 +156,19 @@ async function executeSingleOp(
         .select('id')
         .single<Pick<ColumnRow, 'id'>>()
 
-      if (error) throw error
+      if (error) {
+        // Unique constraint violation on client-generated UUID means a prior
+        // timed-out request already succeeded on the server — treat as idempotent success.
+        if (extractErrorInfo(error).code === '23505') {
+          return { mapped: { tempId: op.tempId, realId: insertId } }
+        }
+        throw error
+      }
       return { mapped: { tempId: op.tempId, realId: data.id } }
     }
 
     case 'rename_column': {
       if (isTempId(op.columnId)) {
-        // Parent add_column hasn't resolved yet; skip until retried or drop if orphaned
         throw Object.assign(new Error('Parent column not yet synced'), { isTempPending: true })
       }
       const { error } = await supabase
@@ -151,9 +208,11 @@ async function executeSingleOp(
       if (isTempId(op.columnId)) {
         throw Object.assign(new Error('Parent column not yet synced'), { isTempPending: true })
       }
+      const insertId = clientId ?? op.clientId ?? makeClientUuid()
       const { data, error } = await supabase
         .from('cards')
         .insert({
+          id: insertId,
           column_id: op.columnId,
           owner_id: userId,
           title: op.title,
@@ -163,7 +222,12 @@ async function executeSingleOp(
         .select('id')
         .single<Pick<CardRow, 'id'>>()
 
-      if (error) throw error
+      if (error) {
+        if (extractErrorInfo(error).code === '23505') {
+          return { mapped: { tempId: op.tempId, realId: insertId } }
+        }
+        throw error
+      }
       return { mapped: { tempId: op.tempId, realId: data.id } }
     }
 
@@ -281,8 +345,8 @@ async function flushOutboxInternal(userId: string): Promise<FlushResult> {
     }
   }
 
-  let ops = await loadOutbox(userId)
-  if (ops.length === 0) {
+  let liveOps = await loadOutbox(userId)
+  if (liveOps.length === 0) {
     return {
       syncedCount: 0,
       remainingCount: 0,
@@ -296,7 +360,7 @@ async function flushOutboxInternal(userId: string): Promise<FlushResult> {
   if (!online) {
     return {
       syncedCount: 0,
-      remainingCount: ops.length,
+      remainingCount: liveOps.length,
       droppedCount: 0,
       idMap: {},
       skippedOffline: true,
@@ -308,7 +372,7 @@ async function flushOutboxInternal(userId: string): Promise<FlushResult> {
   if (sessionError || !sessionData.session?.user || sessionData.session.user.id !== userId) {
     return {
       syncedCount: 0,
-      remainingCount: ops.length,
+      remainingCount: liveOps.length,
       droppedCount: 0,
       idMap: {},
       skippedOffline: true,
@@ -317,22 +381,56 @@ async function flushOutboxInternal(userId: string): Promise<FlushResult> {
 
   const idMap = await loadTempIdMap(userId)
   const newlyMapped: Record<string, string> = {}
+  const droppedTempIds = new Set<string>()
+  const visitedOpIds = new Set<string>()
   let syncedCount = 0
   let droppedCount = 0
   let latestEarlyCount: number | undefined
   let lastError: string | undefined
 
-  while (ops.length > 0) {
-    const currentOp = ops[0]
+  while (liveOps.length > 0) {
+    // Apply any already-known tempId mappings to the head snapshot view
+    let currentOp = liveOps[0]
+    for (const [tempId, realId] of Object.entries(idMap)) {
+      const rewritten = rewriteTempIdInOutbox([currentOp], tempId, realId)
+      currentOp = rewritten[0]
+    }
+
+    // Drop orphaned child ops immediately if their parent temp entity was dropped
+    // or no longer exists anywhere in the queue.
+    const orphanParentId = getMissingParentTempId(currentOp, liveOps, droppedTempIds)
+    if (orphanParentId) {
+      droppedCount++
+      try {
+        liveOps = await removeOutboxOpById(userId, currentOp.id)
+      } catch (storageErr) {
+        return {
+          syncedCount,
+          remainingCount: liveOps.length,
+          droppedCount,
+          idMap: newlyMapped,
+          latestEarlyCount,
+          skippedOffline: false,
+          lastError: extractErrorInfo(storageErr).message,
+        }
+      }
+      continue
+    }
+
+    // Guard against infinite loops if a temp child somehow sits ahead of its parent
+    if (visitedOpIds.has(currentOp.id)) {
+      break
+    }
+    visitedOpIds.add(currentOp.id)
+
     try {
-      const outcome = await executeSingleOp(currentOp, userId)
-      ops = ops.slice(1)
+      const clientId = await ensureClientIdForInsert(userId, currentOp)
+      const outcome = await executeSingleOp(currentOp, userId, clientId)
 
       if (outcome.mapped) {
         const { tempId, realId } = outcome.mapped
         idMap[tempId] = realId
         newlyMapped[tempId] = realId
-        ops = rewriteTempIdInOutbox(ops, tempId, realId)
         await saveTempIdMap(userId, idMap)
       }
 
@@ -344,17 +442,30 @@ async function flushOutboxInternal(userId: string): Promise<FlushResult> {
         syncedCount++
       }
 
-      // Persist progress after every single op so an OS kill mid-flush never re-uploads completed items.
-      await replaceOutbox(userId, ops)
+      // Atomically remove ONLY currentOp.id from the live outbox (and rewrite
+      // any newly mapped tempId inside all remaining/concurrently-added ops).
+      liveOps = await removeOutboxOpById(userId, currentOp.id, outcome.mapped)
     } catch (err) {
       const { message } = extractErrorInfo(err)
       lastError = message
+
+      if (isStorageQuotaError(err)) {
+        return {
+          syncedCount,
+          remainingCount: liveOps.length,
+          droppedCount,
+          idMap: newlyMapped,
+          latestEarlyCount,
+          skippedOffline: false,
+          lastError: message,
+        }
+      }
 
       if (isNetworkLikeError(err)) {
         // Stop immediately on connectivity loss — retry intact queue when back online.
         return {
           syncedCount,
-          remainingCount: ops.length,
+          remainingCount: liveOps.length,
           droppedCount,
           idMap: newlyMapped,
           latestEarlyCount,
@@ -363,19 +474,42 @@ async function flushOutboxInternal(userId: string): Promise<FlushResult> {
         }
       }
 
-      // Permanent 4xx / orphaned op: retry a bounded number of times then drop
+      // If parent temp ID is still pending in the queue, drop if orphaned or stop cleanly
+      if (isTempPendingError(err)) {
+        const missing = getMissingParentTempId(currentOp, liveOps, droppedTempIds)
+        if (missing) {
+          droppedCount++
+          liveOps = await removeOutboxOpById(userId, currentOp.id)
+          continue
+        }
+        return {
+          syncedCount,
+          remainingCount: liveOps.length,
+          droppedCount,
+          idMap: newlyMapped,
+          latestEarlyCount,
+          skippedOffline: false,
+          lastError: message,
+        }
+      }
+
+      // Permanent 4xx / server rejection: retry a bounded number of times then drop
       // so one bad mutation cannot permanently block all subsequent queued changes.
       const nextAttempts = currentOp.attempts + 1
       if (nextAttempts >= MAX_NON_NETWORK_ATTEMPTS) {
-        ops = ops.slice(1)
+        if (currentOp.type === 'add_column' || currentOp.type === 'add_card') {
+          droppedTempIds.add(currentOp.tempId)
+        }
         droppedCount++
-        await replaceOutbox(userId, ops)
+        liveOps = await removeOutboxOpById(userId, currentOp.id)
       } else {
-        ops = [{ ...currentOp, attempts: nextAttempts }, ...ops.slice(1)]
-        await replaceOutbox(userId, ops)
+        liveOps = await updateOutboxOpById(userId, currentOp.id, (existing) => ({
+          ...existing,
+          attempts: nextAttempts,
+        }))
         return {
           syncedCount,
-          remainingCount: ops.length,
+          remainingCount: liveOps.length,
           droppedCount,
           idMap: newlyMapped,
           latestEarlyCount,
@@ -386,14 +520,14 @@ async function flushOutboxInternal(userId: string): Promise<FlushResult> {
     }
   }
 
-  // Queue fully drained: clear temp-ID map safely.
-  if (Object.keys(idMap).length > 0) {
+  // Queue fully drained (confirmed against live storage): clear temp-ID map safely.
+  if (liveOps.length === 0 && Object.keys(idMap).length > 0) {
     await saveTempIdMap(userId, {})
   }
 
   return {
     syncedCount,
-    remainingCount: 0,
+    remainingCount: liveOps.length,
     droppedCount,
     idMap: newlyMapped,
     latestEarlyCount,

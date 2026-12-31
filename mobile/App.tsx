@@ -5,6 +5,7 @@ import {
   AppState,
   Image,
   KeyboardAvoidingView,
+  Linking,
   Platform,
   Pressable,
   ScrollView,
@@ -21,34 +22,35 @@ import { StatusBar } from 'expo-status-bar'
 import * as Haptics from 'expo-haptics'
 import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context'
 import type { User } from '@supabase/supabase-js'
-import {
-  Bell,
-  BellRing,
-  CalendarDays,
-  Check,
-  CheckCircle2,
-  ChevronDown,
-  CloudOff,
-  Flame,
-  History,
-  Plus,
-  RefreshCw,
-  RotateCcw,
-  Search,
-  Shield,
-  X,
-} from 'lucide-react-native'
+import Bell from 'lucide-react-native/icons/bell'
+import BellRing from 'lucide-react-native/icons/bell-ring'
+import CalendarDays from 'lucide-react-native/icons/calendar-days'
+import Check from 'lucide-react-native/icons/check'
+import CheckCircle2 from 'lucide-react-native/icons/check-circle-2'
+import ChevronDown from 'lucide-react-native/icons/chevron-down'
+import CloudOff from 'lucide-react-native/icons/cloud-off'
+import Flame from 'lucide-react-native/icons/flame'
+import History from 'lucide-react-native/icons/history'
+import Plus from 'lucide-react-native/icons/plus'
+import RefreshCw from 'lucide-react-native/icons/refresh-cw'
+import RotateCcw from 'lucide-react-native/icons/rotate-ccw'
+import Search from 'lucide-react-native/icons/search'
+import { SentryGuardIcon } from './src/components/SentryGuardIcon'
+import X from 'lucide-react-native/icons/x'
 import { isSupabaseConfigured, supabase } from './src/lib/supabase'
 import { getFriendlyAppError } from './src/lib/errors'
 import {
   DEFAULT_FOCUS_GUARD_CONFIG,
+  isTaskCompletedBeforeTarget,
   type FocusGuardConfig,
 } from './src/lib/focusGuardRules'
 import {
+  clearNativeFocusGuardOnSignOut,
   drainNativeNotificationActions,
   loadFocusGuardConfig,
   loadLocalDueTimes,
   loadLocalTaskOverrides,
+  migrateLocalFocusIds,
   pruneLocalDueTimes,
   saveFocusGuardConfig,
   setLocalDueTime,
@@ -57,6 +59,7 @@ import {
 } from './src/lib/focusGuard'
 import {
   cancelAllReminders,
+  clearNotificationBadge,
   scheduleDailyReminders,
   sendTestNotification,
 } from './src/lib/notifications'
@@ -64,6 +67,7 @@ import {
   applyOutboxToColumns,
   applyTempIdMapToColumns,
   enqueueOutboxOp,
+  isStorageQuotaError,
   isTempId,
   loadCachedBoard,
   loadOutbox,
@@ -92,7 +96,6 @@ import {
 import {
   COLUMN_ACCENTS,
   DARK_THEME,
-  getTodayMidnight,
   isCardDone,
   isCardDueTodayOrOverdue,
   isCardOverdue,
@@ -114,7 +117,7 @@ import {
 
 const DARK_MODE_STORAGE_KEY = 'kanban-dark-mode'
 const NOTIFICATIONS_STORAGE_KEY = 'kanban-notifications-enabled'
-const NORTHSTAR_LOGO = require('./assets/northstar-logo.png')
+const NORTHSTAR_LOGO = require('./assets/northstar-logo.webp')
 
 const FILTER_LABELS: Record<SearchFilter, string> = {
   all: 'All fields',
@@ -411,9 +414,13 @@ function NorthstarApp() {
   const localDueTimesRef = useRef(localDueTimes)
   localDueTimesRef.current = localDueTimes
 
+  const focusConfigRef = useRef(focusConfig)
+  focusConfigRef.current = focusConfig
+
   const boardScrollRef = useRef<ComponentRef<typeof ScrollView>>(null)
   const pendingDeletesRef = useRef<Map<string, PendingDeleteEntry>>(new Map())
   const pendingColumnDeletesRef = useRef<Map<string, PendingColumnDeleteEntry>>(new Map())
+  const cardUpdateQueuesRef = useRef<Map<string, Promise<void>>>(new Map())
   const toastTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const countedEarlyIdsRef = useRef<Set<string>>(new Set())
   const isAddingColumnRef = useRef(false)
@@ -459,12 +466,25 @@ function NorthstarApp() {
     [clearToastTimer],
   )
 
-  const queueMutation = useCallback(async (userId: string, payload: OutboxPayload) => {
-    const nextOps = await enqueueOutboxOp(userId, payload)
-    setPendingSyncCount(nextOps.length)
-    // Ensure Android WorkManager background task is armed so changes upload even after app close
-    void registerBackgroundSync()
-  }, [])
+  const queueMutation = useCallback(
+    async (userId: string, payload: OutboxPayload) => {
+      try {
+        const nextOps = await enqueueOutboxOp(userId, payload)
+        if (prevUserIdRef.current === userId) {
+          setPendingSyncCount(nextOps.length)
+        }
+        // Ensure Android WorkManager background task is armed so changes upload even after app close
+        void registerBackgroundSync()
+      } catch (err) {
+        const message = isStorageQuotaError(err)
+          ? 'Device storage is full. Please free up space or connect to sync your changes.'
+          : "We couldn't save that offline change on this device right now."
+        setBoardError(message)
+        showToastWithTimeout({ visible: true, message, actionType: 'info' }, 5000)
+      }
+    },
+    [showToastWithTimeout],
+  )
 
   const flushPendingDeletes = useCallback(async () => {
     const colEntries = Array.from(pendingColumnDeletesRef.current.values())
@@ -484,13 +504,14 @@ function NorthstarApp() {
 
     const online = await isDeviceOnline()
 
-    // Flush column deletes first (cascades child cards in Supabase)
+    // Flush column deletes first (cascades child cards in Supabase).
+    // On ANY error (including 401/expired session), queue into outbox so deletes are never silently dropped.
     for (const entry of colEntries) {
       if (!online || isTempId(entry.column.id)) {
         await enqueueOutboxOp(entry.ownerId, {
           type: 'delete_column',
           columnId: entry.column.id,
-        })
+        }).catch(() => {})
         continue
       }
       const { error } = await supabase
@@ -498,11 +519,11 @@ function NorthstarApp() {
         .delete()
         .eq('id', entry.column.id)
         .eq('owner_id', entry.ownerId)
-      if (error && isNetworkLikeError(error)) {
+      if (error) {
         await enqueueOutboxOp(entry.ownerId, {
           type: 'delete_column',
           columnId: entry.column.id,
-        })
+        }).catch(() => {})
       }
     }
 
@@ -510,7 +531,9 @@ function NorthstarApp() {
     for (const entry of cardEntries) {
       if (deletingColIds.has(entry.columnId)) continue
       if (!online || isTempId(entry.card.id)) {
-        await enqueueOutboxOp(entry.ownerId, { type: 'delete_card', cardId: entry.card.id })
+        await enqueueOutboxOp(entry.ownerId, { type: 'delete_card', cardId: entry.card.id }).catch(
+          () => {},
+        )
         continue
       }
       const { error } = await supabase
@@ -518,8 +541,10 @@ function NorthstarApp() {
         .delete()
         .eq('id', entry.card.id)
         .eq('owner_id', entry.ownerId)
-      if (error && isNetworkLikeError(error)) {
-        await enqueueOutboxOp(entry.ownerId, { type: 'delete_card', cardId: entry.card.id })
+      if (error) {
+        await enqueueOutboxOp(entry.ownerId, { type: 'delete_card', cardId: entry.card.id }).catch(
+          () => {},
+        )
       }
     }
   }, [])
@@ -528,6 +553,7 @@ function NorthstarApp() {
     (clearRecovery: boolean) => {
       clearToastTimer()
       countedEarlyIdsRef.current.clear()
+      cardUpdateQueuesRef.current.clear()
       boardIdRef.current = null
       setBoardId(null)
       columnsRef.current = []
@@ -565,12 +591,19 @@ function NorthstarApp() {
     [clearToastTimer],
   )
 
-  const handleUpdateFocusConfig = useCallback((next: FocusGuardConfig) => {
-    setFocusConfig(next)
-    void saveFocusGuardConfig(next).then((saved) => {
-      setFocusConfig(saved)
-    })
-  }, [])
+  const handleUpdateFocusConfig = useCallback(
+    (updater: FocusGuardConfig | ((prev: FocusGuardConfig) => FocusGuardConfig)) => {
+      const next =
+        typeof updater === 'function' ? updater(focusConfigRef.current) : updater
+      focusConfigRef.current = next
+      setFocusConfig(next)
+      void saveFocusGuardConfig(next).then((saved) => {
+        focusConfigRef.current = saved
+        setFocusConfig(saved)
+      })
+    },
+    [],
+  )
 
   const drainAndApplyNativeActions = useCallback(
     async (activeUserId: string, baseColumns?: Column[]) => {
@@ -622,6 +655,10 @@ function NorthstarApp() {
         return false
       }
 
+      if (prevUserIdRef.current !== activeUserId || boardIdRef.current !== activeBoardId) {
+        return false
+      }
+
       const filteredCols = (colRes.data as ColumnRow[]).filter(
         (row) => !pendingColumnDeletesRef.current.has(row.id),
       )
@@ -634,6 +671,9 @@ function NorthstarApp() {
 
       // Replay any still-pending offline edits on top so local work is never clobbered.
       const remainingOutbox = await loadOutbox(activeUserId)
+      if (prevUserIdRef.current !== activeUserId || boardIdRef.current !== activeBoardId) {
+        return false
+      }
       setPendingSyncCount(remainingOutbox.length)
       const mergedColumns = applyOutboxToColumns(serverColumns, remainingOutbox)
 
@@ -645,41 +685,61 @@ function NorthstarApp() {
       commitColumns(mergedColumns, activeUserId, activeBoardId)
       const validCardIds = mergedColumns.flatMap((col) => col.cards.map((c) => c.id))
       const prunedDueTimes = await pruneLocalDueTimes(activeUserId, validCardIds)
-      setLocalDueTimes(prunedDueTimes)
-      localDueTimesRef.current = prunedDueTimes
+      if (prevUserIdRef.current === activeUserId) {
+        setLocalDueTimes(prunedDueTimes)
+        localDueTimesRef.current = prunedDueTimes
+      }
       return true
     },
     [commitColumns],
   )
 
   const syncNow = useCallback(
-    async (activeUserId?: string, opts: { silent?: boolean } = {}) => {
+    async (activeUserId?: string, opts: { silent?: boolean } = {}): Promise<boolean> => {
       const uid = activeUserId ?? user?.id
-      if (!uid || !isSupabaseConfigured) return
+      if (!uid || !isSupabaseConfigured) return false
 
+      let didRefetch = false
       setIsSyncing(true)
       try {
         // Drain native Focus Guard notification actions into outbox BEFORE flushing
         await drainAndApplyNativeActions(uid)
         const result = await flushOutbox(uid)
+        if (prevUserIdRef.current !== uid) return false
         setPendingSyncCount(result.remainingCount)
 
         if (Object.keys(result.idMap).length > 0) {
           const rewritten = applyTempIdMapToColumns(columnsRef.current, result.idMap)
           commitColumns(rewritten, uid, boardIdRef.current)
 
-          // Migrate any local dueTimes attached to temp card IDs to their real server UUIDs
-          let latestDueTimes = localDueTimesRef.current
+          // Migrate local dueTimes AND overrides attached to temp card IDs to real server UUIDs
+          const migrated = await migrateLocalFocusIds(uid, result.idMap)
+          if (prevUserIdRef.current === uid) {
+            setLocalDueTimes(migrated.localDueTimes)
+            localDueTimesRef.current = migrated.localDueTimes
+            setLocalTaskOverrides(migrated.overrides)
+          }
+
+          // Migrate pending deferred delete maps so Undo / timeout hit real UUIDs
           for (const [tempId, realId] of Object.entries(result.idMap)) {
-            if (latestDueTimes[tempId]) {
-              if (!latestDueTimes[realId]) {
-                latestDueTimes = await setLocalDueTime(uid, realId, latestDueTimes[tempId])
-              }
-              latestDueTimes = await setLocalDueTime(uid, tempId, null)
+            const pendingCard = pendingDeletesRef.current.get(tempId)
+            if (pendingCard) {
+              pendingDeletesRef.current.delete(tempId)
+              pendingDeletesRef.current.set(realId, {
+                ...pendingCard,
+                card: { ...pendingCard.card, id: realId },
+                columnId: result.idMap[pendingCard.columnId] ?? pendingCard.columnId,
+              })
+            }
+            const pendingCol = pendingColumnDeletesRef.current.get(tempId)
+            if (pendingCol) {
+              pendingColumnDeletesRef.current.delete(tempId)
+              pendingColumnDeletesRef.current.set(realId, {
+                ...pendingCol,
+                column: { ...pendingCol.column, id: realId },
+              })
             }
           }
-          setLocalDueTimes(latestDueTimes)
-          localDueTimesRef.current = latestDueTimes
 
           // Keep open modal targets pointing at the newly assigned real UUIDs
           setDuePickerTarget((curr) =>
@@ -706,7 +766,7 @@ function NorthstarApp() {
                 }
               : null,
           )
-          // Rewrite temp IDs inside any open column Undo toast so Undo hits the real row
+          // Rewrite temp IDs inside any open Undo toast so Undo hits the real row
           setToast((curr) => {
             if (!curr) return curr
             if (curr.actionType === 'add_column') {
@@ -733,6 +793,36 @@ function NorthstarApp() {
                 }
               }
             }
+            if (curr.actionType === 'delete') {
+              const mappedCardId = result.idMap[curr.data.card.id]
+              const mappedColId = result.idMap[curr.data.columnId]
+              if (mappedCardId || mappedColId) {
+                return {
+                  ...curr,
+                  data: {
+                    ...curr.data,
+                    card: mappedCardId ? { ...curr.data.card, id: mappedCardId } : curr.data.card,
+                    columnId: mappedColId ?? curr.data.columnId,
+                  },
+                }
+              }
+            }
+            if (curr.actionType === 'move') {
+              const mappedCardId = result.idMap[curr.data.cardId]
+              const mappedFromId = result.idMap[curr.data.fromColumnId]
+              const mappedToId = result.idMap[curr.data.toColumnId]
+              if (mappedCardId || mappedFromId || mappedToId) {
+                return {
+                  ...curr,
+                  data: {
+                    ...curr.data,
+                    cardId: mappedCardId ?? curr.data.cardId,
+                    fromColumnId: mappedFromId ?? curr.data.fromColumnId,
+                    toColumnId: mappedToId ?? curr.data.toColumnId,
+                  },
+                }
+              }
+            }
             return curr
           })
         }
@@ -744,7 +834,7 @@ function NorthstarApp() {
 
         if (result.syncedCount > 0) {
           if (boardIdRef.current) {
-            await refetchBoardFromServer(uid, boardIdRef.current)
+            didRefetch = await refetchBoardFromServer(uid, boardIdRef.current)
           }
           if (!opts.silent) {
             showToastWithTimeout(
@@ -775,6 +865,7 @@ function NorthstarApp() {
       } finally {
         setIsSyncing(false)
       }
+      return didRefetch
     },
     [user?.id, commitColumns, drainAndApplyNativeActions, refetchBoardFromServer, showToastWithTimeout],
   )
@@ -864,6 +955,7 @@ function NorthstarApp() {
 
       if (prevId && prevId !== nextId) {
         void flushPendingDeletes()
+        void clearNativeFocusGuardOnSignOut()
         resetUserScopedState(!nextId)
       }
 
@@ -881,6 +973,67 @@ function NorthstarApp() {
       pendingColDeletes.forEach((entry) => clearTimeout(entry.timerId))
     }
   }, [clearToastTimer, flushPendingDeletes, resetUserScopedState])
+
+  // Deep-link handler for `northstar://` password recovery and magic-link callbacks
+  useEffect(() => {
+    if (!isSupabaseConfigured || Platform.OS === 'web') return
+    let active = true
+
+    const handleAuthUrl = async (url: string | null | undefined) => {
+      if (!active || !url || !url.startsWith('northstar://')) return
+      try {
+        const hashIdx = url.indexOf('#')
+        const queryIdx = url.indexOf('?')
+        const rawFragment = hashIdx >= 0 ? url.slice(hashIdx + 1) : ''
+        const rawQuery =
+          queryIdx >= 0
+            ? url.slice(queryIdx + 1, hashIdx >= 0 ? hashIdx : undefined)
+            : ''
+        const parsed = new Map<string, string>()
+        for (const segment of [rawQuery, rawFragment]) {
+          if (!segment) continue
+          for (const pair of segment.split('&')) {
+            const eqIdx = pair.indexOf('=')
+            if (eqIdx <= 0) continue
+            const key = decodeURIComponent(pair.slice(0, eqIdx).replace(/\+/g, ' '))
+            const val = decodeURIComponent(pair.slice(eqIdx + 1).replace(/\+/g, ' '))
+            parsed.set(key, val)
+          }
+        }
+        const code = parsed.get('code') ?? null
+        const accessToken = parsed.get('access_token') ?? null
+        const refreshToken = parsed.get('refresh_token') ?? null
+        const linkType = parsed.get('type') ?? null
+
+        if (code) {
+          const { error } = await supabase.auth.exchangeCodeForSession(code)
+          if (!error && active && linkType === 'recovery') {
+            setIsPasswordRecovery(true)
+          }
+        } else if (accessToken && refreshToken) {
+          const { error } = await supabase.auth.setSession({
+            access_token: accessToken,
+            refresh_token: refreshToken,
+          })
+          if (!error && active && linkType === 'recovery') {
+            setIsPasswordRecovery(true)
+          }
+        }
+      } catch {
+        // Ignore malformed or expired deep links silently
+      }
+    }
+
+    void Linking.getInitialURL().then(handleAuthUrl).catch(() => {})
+    const sub = Linking.addEventListener('url', (event) => {
+      void handleAuthUrl(event.url)
+    })
+
+    return () => {
+      active = false
+      sub.remove()
+    }
+  }, [])
 
   // Load board data (supports cold-start offline via local cache + outbox replay)
   useEffect(() => {
@@ -977,7 +1130,18 @@ function NorthstarApp() {
       try {
         const latestOutbox = await loadOutbox(currentUser.id)
         if (latestOutbox.length > 0) {
-          await flushOutbox(currentUser.id)
+          const flushResult = await flushOutbox(currentUser.id)
+          if (!isMounted) return
+          if (Object.keys(flushResult.idMap).length > 0) {
+            const rewritten = applyTempIdMapToColumns(columnsRef.current, flushResult.idMap)
+            commitColumns(rewritten, currentUser.id, boardIdRef.current)
+            const migrated = await migrateLocalFocusIds(currentUser.id, flushResult.idMap)
+            if (isMounted) {
+              setLocalDueTimes(migrated.localDueTimes)
+              localDueTimesRef.current = migrated.localDueTimes
+              setLocalTaskOverrides(migrated.overrides)
+            }
+          }
         }
 
         const activeBoard = await ensureBoard(currentUser)
@@ -1006,7 +1170,7 @@ function NorthstarApp() {
     return () => {
       isMounted = false
     }
-  }, [user, drainAndApplyNativeActions, refetchBoardFromServer])
+  }, [user, commitColumns, drainAndApplyNativeActions, refetchBoardFromServer])
 
   // Flush outbox + drain native notification actions on foreground resume
   useEffect(() => {
@@ -1015,14 +1179,18 @@ function NorthstarApp() {
     const subscription = AppState.addEventListener('change', (nextState) => {
       if (nextState !== 'active') return
       void (async () => {
-        // Always drain native notification actions on resume, even while offline
-        await drainAndApplyNativeActions(user.id)
         const online = await isDeviceOnline()
         setIsOffline(!online)
         isOfflineRef.current = !online
-        if (!online) return
-        await syncNow(user.id, { silent: true })
-        await refetchBoardFromServer(user.id, boardId)
+        if (!online) {
+          // Always drain native notification actions on resume, even while offline
+          await drainAndApplyNativeActions(user.id)
+          return
+        }
+        const didRefetch = await syncNow(user.id, { silent: true })
+        if (!didRefetch && prevUserIdRef.current === user.id && boardIdRef.current === boardId) {
+          await refetchBoardFromServer(user.id, boardId)
+        }
       })()
     })
 
@@ -1600,158 +1768,185 @@ function NorthstarApp() {
   )
 
   const updateCard = useCallback(
-    async (columnId: string, cardId: string, updates: CardUpdateInput) => {
-      if (!user) return
-      const targetColumn = columnsRef.current.find((col) => col.id === columnId)
-      const currentCard = targetColumn?.cards.find((c) => c.id === cardId)
-      if (!currentCard) return
+    (columnId: string, cardId: string, updates: CardUpdateInput): Promise<void> => {
+      if (!user) return Promise.resolve()
+      const ownerId = user.id
 
-      const prevCard = { ...currentCard }
-      const newTitle = updates.title !== undefined ? updates.title : currentCard.title
-      const newClassification =
-        updates.classification !== undefined
-          ? updates.classification
-          : currentCard.classification
-      const newDescription =
-        updates.description === null
-          ? undefined
-          : updates.description !== undefined
-          ? updates.description
-          : currentCard.description
-      const newDue =
-        updates.due === null
-          ? undefined
-          : updates.due !== undefined
-          ? updates.due
-          : currentCard.due
-      const newProgress =
-        updates.progress !== undefined
-          ? updates.progress
-          : (currentCard.progress ?? 'Yet to be started')
+      const runUpdate = async () => {
+        if (prevUserIdRef.current !== ownerId) return
 
-      const updatedCard: Card = {
-        ...currentCard,
-        title: newTitle,
-        classification: newClassification,
-        description: newDescription,
-        due: newDue,
-        progress: newProgress,
-      }
-
-      // Apply optimistic update synchronously & persist to local cache immediately
-      const next = columnsRef.current.map((col) =>
-        col.id === columnId
-          ? { ...col, cards: col.cards.map((c) => (c.id === cardId ? updatedCard : c)) }
-          : col,
-      )
-      commitColumns(next, user.id, boardIdRef.current)
-
-      const wasDone = isCardDone(prevCard)
-      const isNowDone = newProgress === 'Done' || newClassification === 'Done'
-      const shouldRecordEarly =
-        !wasDone &&
-        isNowDone &&
-        Boolean(newDue) &&
-        !countedEarlyIdsRef.current.has(cardId) &&
-        (() => {
-          const dueDate = parseLocalDate(newDue)
-          return dueDate !== null && getTodayMidnight().getTime() <= dueDate.getTime()
-        })()
-
-      if (!wasDone && isNowDone) {
-        void triggerHaptic('success')
-      }
-
-      if (isOfflineRef.current || isTempId(cardId)) {
-        await queueMutation(user.id, { type: 'update_card', cardId, updates })
-        if (shouldRecordEarly) {
-          countedEarlyIdsRef.current.add(cardId)
-          await queueMutation(user.id, { type: 'record_early_completion', cardId })
+        // Always read the latest card state from columnsRef (falling back across lanes if moved)
+        let activeColumnId = columnId
+        let currentCard = columnsRef.current
+          .find((col) => col.id === columnId)
+          ?.cards.find((c) => c.id === cardId)
+        if (!currentCard) {
+          for (const col of columnsRef.current) {
+            const found = col.cards.find((c) => c.id === cardId)
+            if (found) {
+              activeColumnId = col.id
+              currentCard = found
+              break
+            }
+          }
         }
-        return
-      }
+        if (!currentCard) return
 
-      const descriptionJson = serializeCardMetadata(newDescription, newDue, newProgress)
-      const { error } = await supabase
-        .from('cards')
-        .update({
+        const prevCard = { ...currentCard }
+        const newTitle = updates.title !== undefined ? updates.title : currentCard.title
+        const newClassification =
+          updates.classification !== undefined
+            ? updates.classification
+            : currentCard.classification
+        const newDescription =
+          updates.description === null
+            ? undefined
+            : updates.description !== undefined
+            ? updates.description
+            : currentCard.description
+        const newDue =
+          updates.due === null
+            ? undefined
+            : updates.due !== undefined
+            ? updates.due
+            : currentCard.due
+        const newProgress =
+          updates.progress !== undefined
+            ? updates.progress
+            : (currentCard.progress ?? 'Yet to be started')
+
+        const updatedCard: Card = {
+          ...currentCard,
           title: newTitle,
           classification: newClassification,
-          description: descriptionJson,
-          due: newDue || null,
-        })
-        .eq('id', cardId)
-        .eq('owner_id', user.id)
+          description: newDescription,
+          due: newDue,
+          progress: newProgress,
+        }
 
-      if (error) {
-        if (isNetworkLikeError(error)) {
-          setIsOffline(true)
-          isOfflineRef.current = true
-          await queueMutation(user.id, { type: 'update_card', cardId, updates })
+        // Apply optimistic update synchronously & persist to local cache immediately
+        const next = columnsRef.current.map((col) =>
+          col.id === activeColumnId
+            ? { ...col, cards: col.cards.map((c) => (c.id === cardId ? updatedCard : c)) }
+            : col,
+        )
+        commitColumns(next, ownerId, boardIdRef.current)
+
+        const wasDone = isCardDone(prevCard)
+        const isNowDone = newProgress === 'Done' || newClassification === 'Done'
+        const localDueTime = newDue === undefined ? undefined : localDueTimesRef.current[cardId]
+        const shouldRecordEarly =
+          !wasDone &&
+          isNowDone &&
+          Boolean(newDue) &&
+          !countedEarlyIdsRef.current.has(cardId) &&
+          isTaskCompletedBeforeTarget(newDue, localDueTime)
+
+        if (!wasDone && isNowDone) {
+          void triggerHaptic('success')
+        }
+
+        if (isOfflineRef.current || isTempId(cardId)) {
+          await queueMutation(ownerId, { type: 'update_card', cardId, updates })
           if (shouldRecordEarly) {
             countedEarlyIdsRef.current.add(cardId)
-            await queueMutation(user.id, { type: 'record_early_completion', cardId })
+            await queueMutation(ownerId, { type: 'record_early_completion', cardId })
           }
           return
         }
 
-        // Non-network error: revert only the failed fields
-        const reverted = columnsRef.current.map((col) =>
-          col.id === columnId
-            ? {
-                ...col,
-                cards: col.cards.map((c) =>
-                  c.id === cardId
-                    ? {
-                        ...c,
-                        title: updates.title !== undefined ? prevCard.title : c.title,
-                        classification:
-                          updates.classification !== undefined
-                            ? prevCard.classification
-                            : c.classification,
-                        description:
-                          updates.description !== undefined
-                            ? prevCard.description
-                            : c.description,
-                        due: updates.due !== undefined ? prevCard.due : c.due,
-                        progress:
-                          updates.progress !== undefined ? prevCard.progress : c.progress,
-                      }
-                    : c,
-                ),
-              }
-            : col,
-        )
-        commitColumns(reverted, user.id, boardIdRef.current)
-        setBoardError(getFriendlyAppError(error, 'update_card'))
-        return
-      }
+        const descriptionJson = serializeCardMetadata(newDescription, newDue, newProgress)
+        const { error } = await supabase
+          .from('cards')
+          .update({
+            title: newTitle,
+            classification: newClassification,
+            description: descriptionJson,
+            due: newDue || null,
+          })
+          .eq('id', cardId)
+          .eq('owner_id', ownerId)
 
-      if (shouldRecordEarly) {
-        countedEarlyIdsRef.current.add(cardId)
-        const { data: nextCount, error: rpcError } = await supabase.rpc(
-          'record_early_completion',
-          { p_card_id: cardId },
-        )
-        if (rpcError) {
-          if (isNetworkLikeError(rpcError)) {
-            await queueMutation(user.id, { type: 'record_early_completion', cardId })
-          } else {
-            countedEarlyIdsRef.current.delete(cardId)
-            setBoardError('Could not update early completion counter right now.')
+        if (prevUserIdRef.current !== ownerId) return
+
+        if (error) {
+          if (isNetworkLikeError(error)) {
+            setIsOffline(true)
+            isOfflineRef.current = true
+            await queueMutation(ownerId, { type: 'update_card', cardId, updates })
+            if (shouldRecordEarly) {
+              countedEarlyIdsRef.current.add(cardId)
+              await queueMutation(ownerId, { type: 'record_early_completion', cardId })
+            }
+            return
           }
-        } else if (typeof nextCount === 'number') {
-          earlyCountRef.current = nextCount
-          setEarlyCompletionsCount(nextCount)
-          if (boardIdRef.current) {
-            void saveCachedBoard(user.id, {
-              boardId: boardIdRef.current,
-              columns: columnsRef.current,
-              earlyCompletionsCount: nextCount,
-            })
+
+          // Non-network error: revert only the failed fields
+          const reverted = columnsRef.current.map((col) => ({
+            ...col,
+            cards: col.cards.map((c) =>
+              c.id === cardId
+                ? {
+                    ...c,
+                    title: updates.title !== undefined ? prevCard.title : c.title,
+                    classification:
+                      updates.classification !== undefined
+                        ? prevCard.classification
+                        : c.classification,
+                    description:
+                      updates.description !== undefined
+                        ? prevCard.description
+                        : c.description,
+                    due: updates.due !== undefined ? prevCard.due : c.due,
+                    progress:
+                      updates.progress !== undefined ? prevCard.progress : c.progress,
+                  }
+                : c,
+            ),
+          }))
+          commitColumns(reverted, ownerId, boardIdRef.current)
+          setBoardError(getFriendlyAppError(error, 'update_card'))
+          return
+        }
+
+        if (shouldRecordEarly) {
+          countedEarlyIdsRef.current.add(cardId)
+          const { data: nextCount, error: rpcError } = await supabase.rpc(
+            'record_early_completion',
+            { p_card_id: cardId },
+          )
+          if (prevUserIdRef.current !== ownerId) return
+          if (rpcError) {
+            if (isNetworkLikeError(rpcError)) {
+              await queueMutation(ownerId, { type: 'record_early_completion', cardId })
+            } else {
+              countedEarlyIdsRef.current.delete(cardId)
+              setBoardError('Could not update early completion counter right now.')
+            }
+          } else if (typeof nextCount === 'number') {
+            earlyCountRef.current = nextCount
+            setEarlyCompletionsCount(nextCount)
+            if (boardIdRef.current) {
+              void saveCachedBoard(ownerId, {
+                boardId: boardIdRef.current,
+                columns: columnsRef.current,
+                earlyCompletionsCount: nextCount,
+              })
+            }
           }
         }
       }
+
+      // Serialize rapid edits per cardId so concurrent updates never clobber each other
+      const prevTask = cardUpdateQueuesRef.current.get(cardId) ?? Promise.resolve()
+      const chained = prevTask.then(runUpdate, runUpdate)
+      cardUpdateQueuesRef.current.set(cardId, chained)
+      void chained.finally(() => {
+        if (cardUpdateQueuesRef.current.get(cardId) === chained) {
+          cardUpdateQueuesRef.current.delete(cardId)
+        }
+      })
+      return chained
     },
     [user, commitColumns, queueMutation],
   )
@@ -2298,6 +2493,8 @@ function NorthstarApp() {
       }
     }
     await unregisterBackgroundSync()
+    await clearNativeFocusGuardOnSignOut()
+    await clearNotificationBadge()
     if (isPushEnabled) {
       await cancelAllReminders().catch(() => {})
       setIsPushEnabled(false)
@@ -2609,7 +2806,7 @@ function NorthstarApp() {
                 {focusConfig.enabled && focusConfig.blockedPackages.length > 0 ? (
                   <Pressable
                     onPress={() => setIsFocusGuardOpen(true)}
-                    accessibilityLabel={`Focus Guard active with ${focusConfig.blockedPackages.length} blocked apps`}
+                    accessibilityLabel={`Sentry active with ${focusConfig.blockedPackages.length} blocked apps`}
                     style={({ pressed }) => [
                       styles.focusPillBtn,
                       {
@@ -2619,7 +2816,7 @@ function NorthstarApp() {
                       },
                     ]}
                   >
-                    <Shield size={14} color={theme.accentText} />
+                    <SentryGuardIcon size={14} color={theme.accentText} />
                     <Text style={[styles.focusPillText, { color: theme.accentText }]}>
                       {focusConfig.blockedPackages.length}
                     </Text>
@@ -2872,11 +3069,13 @@ function NorthstarApp() {
         dueTime={duePickerTarget ? localDueTimes[duePickerTarget.card.id] : undefined}
         onSave={(due, dueTime) => {
           if (!duePickerTarget) return
+          const activeUid = user.id
           const { columnId, card } = duePickerTarget
           void updateCard(columnId, card.id, { due })
           const nextLocalTime = due === null ? null : dueTime
           if (nextLocalTime !== undefined) {
-            void setLocalDueTime(user.id, card.id, nextLocalTime).then((updated) => {
+            void setLocalDueTime(activeUid, card.id, nextLocalTime).then((updated) => {
+              if (prevUserIdRef.current !== activeUid) return
               setLocalDueTimes(updated)
               localDueTimesRef.current = updated
             })
@@ -2904,7 +3103,7 @@ function NorthstarApp() {
         theme={theme}
         card={moveSheetTarget?.card ?? null}
         sourceColumnId={moveSheetTarget?.columnId ?? null}
-        columns={visibleColumns}
+        columns={columns}
         reorderDisabled={sortByDueDate}
         onMoveToColumn={(cardId, fromId, toId) => void moveCardToColumn(cardId, fromId, toId)}
         onReorder={(cardId, colId, dir) => void reorderCard(cardId, colId, dir)}

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   ActivityIndicator,
   Alert,
@@ -15,26 +15,24 @@ import {
   View,
 } from 'react-native'
 import { SafeAreaView } from 'react-native-safe-area-context'
-import {
-  AlertTriangle,
-  CheckCircle2,
-  Clock,
-  ExternalLink,
-  Eye,
-  Minus,
-  Plus,
-  RefreshCw,
-  RotateCcw,
-  ScrollText,
-  Search,
-  Shield,
-  ShieldCheck,
-  ShieldOff,
-  Smartphone,
-  Timer,
-  Trash2,
-  X,
-} from 'lucide-react-native'
+import AlertTriangle from 'lucide-react-native/icons/alert-triangle'
+import CheckCircle2 from 'lucide-react-native/icons/check-circle-2'
+import Clock from 'lucide-react-native/icons/clock'
+import ExternalLink from 'lucide-react-native/icons/external-link'
+import Eye from 'lucide-react-native/icons/eye'
+import Minus from 'lucide-react-native/icons/minus'
+import Plus from 'lucide-react-native/icons/plus'
+import RefreshCw from 'lucide-react-native/icons/refresh-cw'
+import RotateCcw from 'lucide-react-native/icons/rotate-ccw'
+import ScrollText from 'lucide-react-native/icons/scroll-text'
+import Search from 'lucide-react-native/icons/search'
+import { SentryGuardIcon } from './SentryGuardIcon'
+import ShieldCheck from 'lucide-react-native/icons/shield-check'
+import ShieldOff from 'lucide-react-native/icons/shield-off'
+import Smartphone from 'lucide-react-native/icons/smartphone'
+import Timer from 'lucide-react-native/icons/timer'
+import Trash2 from 'lucide-react-native/icons/trash-2'
+import X from 'lucide-react-native/icons/x'
 import type { Column } from '../types/kanban'
 import type { ThemeColors } from '../theme'
 import {
@@ -65,6 +63,10 @@ import {
 type FocusTab = 'status' | 'apps' | 'timers' | 'log'
 type AppFilter = 'all' | 'blocked' | 'allowed'
 
+type FocusGuardConfigUpdater =
+  | FocusGuardConfig
+  | ((prev: FocusGuardConfig) => FocusGuardConfig)
+
 type FocusGuardModalProps = {
   visible: boolean
   theme: ThemeColors
@@ -72,7 +74,7 @@ type FocusGuardModalProps = {
   columns: Column[]
   localDueTimes: Record<string, string>
   overrides?: LocalTaskOverrides
-  onUpdateConfig: (next: FocusGuardConfig) => void
+  onUpdateConfig: (next: FocusGuardConfigUpdater) => void
   onClose: () => void
 }
 
@@ -89,12 +91,6 @@ const PERMISSION_ITEMS: PermissionChecklistItem[] = [
     target: 'accessibility',
     title: 'Accessibility Service',
     description: 'Detects when a blocked app opens (event-driven, no battery polling).',
-  },
-  {
-    key: 'usageStatsEnabled',
-    target: 'usage_stats',
-    title: 'Usage Access',
-    description: 'Backup check for foreground app detection on strict Android builds.',
   },
   {
     key: 'notificationsEnabled',
@@ -228,6 +224,134 @@ function StepperRow({
   )
 }
 
+type AppRowProps = {
+  item: InstalledAppInfo
+  isBlocked: boolean
+  isAllowed: boolean
+  iconUri: string | null | undefined
+  cardBg: string
+  cardBorder: string
+  surfaceBg: string
+  theme: ThemeColors
+  onSetMode: (app: InstalledAppInfo, mode: 'off' | 'allowed' | 'blocked') => void
+}
+
+const AppRow = memo(function AppRow({
+  item,
+  isBlocked,
+  isAllowed,
+  iconUri,
+  cardBg,
+  cardBorder,
+  surfaceBg,
+  theme,
+  onSetMode,
+}: AppRowProps) {
+  const initial = item.label.trim().charAt(0).toUpperCase() || '?'
+
+  return (
+    <View style={[styles.appRow, { backgroundColor: cardBg, borderColor: cardBorder }]}>
+      <View style={styles.appRowTop}>
+        {iconUri ? (
+          <Image source={{ uri: iconUri }} style={styles.appIcon} />
+        ) : (
+          <View
+            style={[
+              styles.appIconFallback,
+              { backgroundColor: surfaceBg, borderColor: cardBorder },
+            ]}
+          >
+            <Text style={[styles.appIconFallbackText, { color: theme.textMuted }]}>
+              {initial}
+            </Text>
+          </View>
+        )}
+
+        <View style={styles.flexOne}>
+          <Text numberOfLines={1} style={[styles.appLabel, { color: theme.textTitle }]}>
+            {item.label}
+          </Text>
+          <Text numberOfLines={1} style={[styles.appPkg, { color: theme.textMuted }]}>
+            {item.packageName}
+          </Text>
+          {item.isSystemRecommendedAllowed ? (
+            <View
+              style={[
+                styles.essentialPill,
+                {
+                  backgroundColor: theme.successSoft,
+                  borderColor: theme.successBorder,
+                },
+              ]}
+            >
+              <ShieldCheck size={11} color={theme.successText} />
+              <Text style={[styles.essentialPillText, { color: theme.successText }]}>
+                Recommended to keep allowed
+              </Text>
+            </View>
+          ) : null}
+        </View>
+      </View>
+
+      <View style={styles.modeRow}>
+        {(
+          [
+            { id: 'off', label: 'Off' },
+            { id: 'allowed', label: 'Allowed' },
+            { id: 'blocked', label: 'Blocked' },
+          ] as const
+        ).map((opt) => {
+          const active =
+            (opt.id === 'blocked' && isBlocked) ||
+            (opt.id === 'allowed' && isAllowed) ||
+            (opt.id === 'off' && !isBlocked && !isAllowed)
+          const activeBg =
+            opt.id === 'blocked'
+              ? theme.dangerSoft
+              : opt.id === 'allowed'
+              ? theme.successSoft
+              : theme.surfaceMuted
+          const activeBorder =
+            opt.id === 'blocked'
+              ? theme.dangerBorder
+              : opt.id === 'allowed'
+              ? theme.successBorder
+              : cardBorder
+          const activeColor =
+            opt.id === 'blocked'
+              ? theme.dangerText
+              : opt.id === 'allowed'
+              ? theme.successText
+              : theme.textTitle
+
+          return (
+            <Pressable
+              key={opt.id}
+              onPress={() => onSetMode(item, opt.id)}
+              style={[
+                styles.modeBtn,
+                {
+                  backgroundColor: active ? activeBg : surfaceBg,
+                  borderColor: active ? activeBorder : cardBorder,
+                },
+              ]}
+            >
+              <Text
+                style={[
+                  styles.modeBtnText,
+                  { color: active ? activeColor : theme.textMuted },
+                ]}
+              >
+                {opt.label}
+              </Text>
+            </Pressable>
+          )
+        })}
+      </View>
+    </View>
+  )
+})
+
 export function FocusGuardModal({
   visible,
   theme,
@@ -248,6 +372,7 @@ export function FocusGuardModal({
   const [bypassLog, setBypassLog] = useState<BypassLogEntry[]>([])
   const [isLoadingLog, setIsLoadingLog] = useState(false)
   const [isRefreshingStatus, setIsRefreshingStatus] = useState(false)
+  const [nowMs, setNowMs] = useState(() => Date.now())
 
   // In-memory lazy 48x48 icons ONLY for visible rows; never persisted to disk.
   const [iconCache, setIconCache] = useState<Record<string, string | null>>({})
@@ -255,56 +380,97 @@ export function FocusGuardModal({
   const iconCacheRef = useRef<Record<string, string | null>>({})
   iconCacheRef.current = iconCache
 
+  const isVisibleRef = useRef(visible)
+  isVisibleRef.current = visible
+  const isMountedRef = useRef(true)
+  const isActionBusyRef = useRef(false)
+
+  useEffect(() => {
+    isMountedRef.current = true
+    return () => {
+      isMountedRef.current = false
+    }
+  }, [])
+
+  // Live 15s tick while modal is open so activeLockCount and pass countdown stay fresh
+  useEffect(() => {
+    if (!visible) return
+    setNowMs(Date.now())
+    const interval = setInterval(() => {
+      setNowMs(Date.now())
+    }, 15_000)
+    return () => clearInterval(interval)
+  }, [visible])
+
   const nativeAvailable = isFocusGuardNativeAvailable()
 
   const refreshStatus = useCallback(async () => {
     if (!nativeAvailable) {
-      setPermissions(EMPTY_PERMISSIONS)
-      setActivePass(null)
+      if (isMountedRef.current && isVisibleRef.current) {
+        setPermissions(EMPTY_PERMISSIONS)
+        setActivePass(null)
+      }
       return
     }
     setIsRefreshingStatus(true)
     try {
       const [perms, pass] = await Promise.all([getPermissionStatus(), getActivePass()])
+      if (!isMountedRef.current || !isVisibleRef.current) return
       setPermissions(perms)
       setActivePass(pass)
     } catch {
       // Keep previous status values on transient failure
     } finally {
-      setIsRefreshingStatus(false)
+      if (isMountedRef.current) {
+        setIsRefreshingStatus(false)
+      }
     }
   }, [nativeAvailable])
 
   const loadApps = useCallback(async () => {
     if (!nativeAvailable) {
-      setInstalledApps([])
+      if (isMountedRef.current) {
+        setInstalledApps([])
+      }
       return
     }
     setIsLoadingApps(true)
     try {
       const apps = await listInstalledApps()
+      if (!isMountedRef.current || !isVisibleRef.current) return
       const sorted = [...apps].sort((a, b) => a.label.localeCompare(b.label))
       setInstalledApps(sorted)
     } catch {
-      setInstalledApps([])
+      if (isMountedRef.current && isVisibleRef.current) {
+        setInstalledApps([])
+      }
     } finally {
-      setIsLoadingApps(false)
+      if (isMountedRef.current) {
+        setIsLoadingApps(false)
+      }
     }
   }, [nativeAvailable])
 
   const loadLog = useCallback(async () => {
     if (!nativeAvailable) {
-      setBypassLog([])
+      if (isMountedRef.current) {
+        setBypassLog([])
+      }
       return
     }
     setIsLoadingLog(true)
     try {
       const entries = await getLocalBypassLog()
+      if (!isMountedRef.current || !isVisibleRef.current) return
       setBypassLog(entries)
     } catch {
-      setBypassLog([])
+      if (isMountedRef.current && isVisibleRef.current) {
+        setBypassLog([])
+      }
     } finally {
-      setIsLoadingLog(false)
+      if (isMountedRef.current) {
+        setIsLoadingLog(false)
+      }
     }
   }, [nativeAvailable])
 
@@ -339,16 +505,18 @@ export function FocusGuardModal({
 
   const loadVisibleIcon = useCallback(
     (packageName: string) => {
-      if (!nativeAvailable) return
+      if (!nativeAvailable || !isVisibleRef.current || !isMountedRef.current) return
       if (packageName in iconCacheRef.current) return
       if (iconInFlightRef.current.has(packageName)) return
       iconInFlightRef.current.add(packageName)
 
       void getAppIcon(packageName)
         .then((uri) => {
+          if (!isMountedRef.current || !isVisibleRef.current) return
           setIconCache((prev) => ({ ...prev, [packageName]: uri ?? null }))
         })
         .catch(() => {
+          if (!isMountedRef.current || !isVisibleRef.current) return
           setIconCache((prev) => ({ ...prev, [packageName]: null }))
         })
         .finally(() => {
@@ -391,8 +559,8 @@ export function FocusGuardModal({
           cancelledLocally: overrides?.cancelled[card.id] === true,
         })),
     )
-    return getLockingTasks(tasks, Date.now(), config.timers).length
-  }, [columns, localDueTimes, overrides, config.timers])
+    return getLockingTasks(tasks, nowMs, config.timers).length
+  }, [columns, localDueTimes, overrides, config.timers, nowMs])
 
   const filteredApps = useMemo(() => {
     const query = appSearch.trim().toLowerCase()
@@ -430,19 +598,21 @@ export function FocusGuardModal({
   const setAppMode = useCallback(
     (app: InstalledAppInfo, mode: 'off' | 'allowed' | 'blocked') => {
       const applyChange = () => {
-        const nextBlocked = config.blockedPackages.filter((p) => p !== app.packageName)
-        const nextAllowed = config.allowedPackages.filter((p) => p !== app.packageName)
+        onUpdateConfig((prev) => {
+          const nextBlocked = prev.blockedPackages.filter((p) => p !== app.packageName)
+          const nextAllowed = prev.allowedPackages.filter((p) => p !== app.packageName)
 
-        if (mode === 'blocked') {
-          nextBlocked.push(app.packageName)
-        } else if (mode === 'allowed') {
-          nextAllowed.push(app.packageName)
-        }
+          if (mode === 'blocked') {
+            nextBlocked.push(app.packageName)
+          } else if (mode === 'allowed') {
+            nextAllowed.push(app.packageName)
+          }
 
-        onUpdateConfig({
-          ...config,
-          blockedPackages: nextBlocked,
-          allowedPackages: nextAllowed,
+          return {
+            ...prev,
+            blockedPackages: nextBlocked,
+            allowedPackages: nextAllowed,
+          }
         })
       }
 
@@ -460,56 +630,68 @@ export function FocusGuardModal({
 
       applyChange()
     },
-    [config, onUpdateConfig, blockedSet],
+    [onUpdateConfig, blockedSet],
   )
 
   const updateTimer = useCallback(
     <K extends keyof FocusTimers>(key: K, value: FocusTimers[K]) => {
-      onUpdateConfig({
-        ...config,
+      onUpdateConfig((prev) => ({
+        ...prev,
         timers: {
-          ...config.timers,
+          ...prev.timers,
           [key]: value,
         },
-      })
+      }))
     },
-    [config, onUpdateConfig],
+    [onUpdateConfig],
   )
 
   const handleOpenSettings = useCallback(
     async (target: PermissionTarget) => {
-      if (!nativeAvailable) {
-        Alert.alert(
-          'Android build required',
-          'App blocking settings are available in the installed Android .apk build.',
-        )
-        return
-      }
-      const ok = await openPermissionSettings(target)
-      if (!ok) {
-        Alert.alert(
-          'Could not open settings',
-          'Please open your phone Settings app manually to grant this permission.',
-        )
+      if (isActionBusyRef.current) return
+      isActionBusyRef.current = true
+      try {
+        if (!nativeAvailable) {
+          Alert.alert(
+            'Android build required',
+            'App blocking settings are available in the installed Android .apk build.',
+          )
+          return
+        }
+        const ok = await openPermissionSettings(target)
+        if (!ok) {
+          Alert.alert(
+            'Could not open settings',
+            'Please open your phone Settings app manually to grant this permission.',
+          )
+        }
+      } finally {
+        isActionBusyRef.current = false
       }
     },
     [nativeAvailable],
   )
 
   const handlePreviewBlocker = useCallback(async () => {
-    if (!nativeAvailable) {
-      Alert.alert(
-        'Android build required',
-        'Previewing the lock screen requires the installed Android .apk build.',
-      )
-      return
-    }
-    const ok = await openTestBlocker()
-    if (!ok) {
-      Alert.alert(
-        'Preview unavailable',
-        'Could not launch the lock screen preview on this device right now.',
-      )
+    if (isActionBusyRef.current) return
+    isActionBusyRef.current = true
+    try {
+      if (!nativeAvailable) {
+        Alert.alert(
+          'Android build required',
+          'Previewing the lock screen requires the installed Android .apk build.',
+        )
+        return
+      }
+      const ok = await openTestBlocker()
+      if (!ok) {
+        Alert.alert(
+          'Preview unavailable',
+          'Could not launch the lock screen preview on this device right now.',
+        )
+      }
+    } finally {
+      isActionBusyRef.current = false
     }
   }, [nativeAvailable])
 
@@ -538,9 +720,9 @@ export function FocusGuardModal({
   const surfaceBg = theme.isDark ? '#1e293b' : '#f8fafc'
 
   const grantedCount = PERMISSION_ITEMS.filter((item) => permissions[item.key]).length
-  const activePassValid = activePass !== null && activePass.expiresAtMs > Date.now()
+  const activePassValid = activePass !== null && activePass.expiresAtMs > nowMs
   const activePassMinutesLeft = activePassValid
-    ? Math.max(1, Math.ceil((activePass.expiresAtMs - Date.now()) / 60_000))
+    ? Math.max(1, Math.ceil((activePass.expiresAtMs - nowMs) / 60_000))
     : 0
 
   const isDeadlinePreset = config.timers.lockOffsetMinutes === 0
@@ -561,119 +743,19 @@ export function FocusGuardModal({
   )
 
   const renderAppRow = useCallback(
-    ({ item }: { item: InstalledAppInfo }) => {
-      const isBlocked = blockedSet.has(item.packageName)
-      const isAllowed = allowedSet.has(item.packageName)
-      const iconUri = iconCache[item.packageName]
-      const initial = item.label.trim().charAt(0).toUpperCase() || '?'
-
-      return (
-        <View
-          style={[
-            styles.appRow,
-            { backgroundColor: cardBg, borderColor: cardBorder },
-          ]}
-        >
-          <View style={styles.appRowTop}>
-            {iconUri ? (
-              <Image source={{ uri: iconUri }} style={styles.appIcon} />
-            ) : (
-              <View
-                style={[
-                  styles.appIconFallback,
-                  { backgroundColor: surfaceBg, borderColor: cardBorder },
-                ]}
-              >
-                <Text style={[styles.appIconFallbackText, { color: theme.textMuted }]}>
-                  {initial}
-                </Text>
-              </View>
-            )}
-
-            <View style={styles.flexOne}>
-              <Text numberOfLines={1} style={[styles.appLabel, { color: theme.textTitle }]}>
-                {item.label}
-              </Text>
-              <Text numberOfLines={1} style={[styles.appPkg, { color: theme.textMuted }]}>
-                {item.packageName}
-              </Text>
-              {item.isSystemRecommendedAllowed ? (
-                <View
-                  style={[
-                    styles.essentialPill,
-                    {
-                      backgroundColor: theme.successSoft,
-                      borderColor: theme.successBorder,
-                    },
-                  ]}
-                >
-                  <ShieldCheck size={11} color={theme.successText} />
-                  <Text style={[styles.essentialPillText, { color: theme.successText }]}>
-                    Recommended to keep allowed
-                  </Text>
-                </View>
-              ) : null}
-            </View>
-          </View>
-
-          <View style={styles.modeRow}>
-            {(
-              [
-                { id: 'off', label: 'Off' },
-                { id: 'allowed', label: 'Allowed' },
-                { id: 'blocked', label: 'Blocked' },
-              ] as const
-            ).map((opt) => {
-              const active =
-                (opt.id === 'blocked' && isBlocked) ||
-                (opt.id === 'allowed' && isAllowed) ||
-                (opt.id === 'off' && !isBlocked && !isAllowed)
-              const activeBg =
-                opt.id === 'blocked'
-                  ? theme.dangerSoft
-                  : opt.id === 'allowed'
-                  ? theme.successSoft
-                  : theme.surfaceMuted
-              const activeBorder =
-                opt.id === 'blocked'
-                  ? theme.dangerBorder
-                  : opt.id === 'allowed'
-                  ? theme.successBorder
-                  : cardBorder
-              const activeColor =
-                opt.id === 'blocked'
-                  ? theme.dangerText
-                  : opt.id === 'allowed'
-                  ? theme.successText
-                  : theme.textTitle
-
-              return (
-                <Pressable
-                  key={opt.id}
-                  onPress={() => setAppMode(item, opt.id)}
-                  style={[
-                    styles.modeBtn,
-                    {
-                      backgroundColor: active ? activeBg : surfaceBg,
-                      borderColor: active ? activeBorder : cardBorder,
-                    },
-                  ]}
-                >
-                  <Text
-                    style={[
-                      styles.modeBtnText,
-                      { color: active ? activeColor : theme.textMuted },
-                    ]}
-                  >
-                    {opt.label}
-                  </Text>
-                </Pressable>
-              )
-            })}
-          </View>
-        </View>
-      )
-    },
+    ({ item }: { item: InstalledAppInfo }) => (
+      <AppRow
+        item={item}
+        isBlocked={blockedSet.has(item.packageName)}
+        isAllowed={allowedSet.has(item.packageName)}
+        iconUri={iconCache[item.packageName]}
+        cardBg={cardBg}
+        cardBorder={cardBorder}
+        surfaceBg={surfaceBg}
+        theme={theme}
+        onSetMode={setAppMode}
+      />
+    ),
     [blockedSet, allowedSet, iconCache, cardBg, cardBorder, surfaceBg, theme, setAppMode],
   )
 
@@ -700,11 +782,11 @@ export function FocusGuardModal({
                 },
               ]}
             >
-              <Shield size={18} color={config.enabled ? theme.accent : theme.textMuted} />
+              <SentryGuardIcon size={18} color={config.enabled ? theme.accent : theme.textMuted} />
             </View>
             <View>
               <Text style={[styles.headerTitle, { color: theme.textTitle }]}>
-                Focus Guard
+                Sentry
               </Text>
               <Text style={[styles.headerSubtitle, { color: theme.textMuted }]}>
                 {config.enabled
@@ -717,7 +799,7 @@ export function FocusGuardModal({
           <Pressable
             onPress={onClose}
             hitSlop={8}
-            accessibilityLabel="Close Focus Guard"
+            accessibilityLabel="Close Sentry"
             style={[styles.closeBtn, { backgroundColor: surfaceBg, borderColor: cardBorder }]}
           >
             <X size={18} color={theme.textTitle} />
@@ -800,7 +882,7 @@ export function FocusGuardModal({
               <View style={styles.masterRow}>
                 <View style={styles.flexOne}>
                   <Text style={[styles.cardTitle, { color: theme.textTitle }]}>
-                    Enable Focus Guard
+                    Enable Sentry
                   </Text>
                   <Text style={[styles.cardBody, { color: theme.textMuted }]}>
                     Blocks only the apps you pick when an incomplete task with a completion time
@@ -810,7 +892,7 @@ export function FocusGuardModal({
                 <Switch
                   value={config.enabled}
                   onValueChange={(nextEnabled) =>
-                    onUpdateConfig({ ...config, enabled: nextEnabled })
+                    onUpdateConfig((prev) => ({ ...prev, enabled: nextEnabled }))
                   }
                   trackColor={{
                     false: theme.isDark ? '#334155' : '#cbd5e1',
@@ -972,7 +1054,7 @@ export function FocusGuardModal({
               </Text>
               <Text style={[styles.cardBody, { color: theme.textMain }]}>
                 If Android greys out Accessibility, open App Info → ⋮ → Allow restricted
-                settings, then return and turn on Northstar Focus Guard.
+                settings, then return and turn on Northstar Sentry.
               </Text>
               <Pressable
                 onPress={() => void handleOpenSettings('app_details')}
@@ -1312,7 +1394,10 @@ export function FocusGuardModal({
 
             <Pressable
               onPress={() =>
-                onUpdateConfig({ ...config, timers: { ...DEFAULT_FOCUS_TIMERS } })
+                onUpdateConfig((prev) => ({
+                  ...prev,
+                  timers: { ...DEFAULT_FOCUS_TIMERS },
+                }))
               }
               style={[
                 styles.secondaryActionBtn,

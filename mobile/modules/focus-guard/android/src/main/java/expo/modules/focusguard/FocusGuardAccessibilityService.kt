@@ -1,9 +1,13 @@
 package expo.modules.focusguard
 
 import android.accessibilityservice.AccessibilityService
+import android.app.KeyguardManager
+import android.content.Context
 import android.content.Intent
+import android.media.AudioManager
+import android.os.PowerManager
 import android.os.SystemClock
-import android.provider.Settings
+import android.telecom.TelecomManager
 import android.view.accessibility.AccessibilityEvent
 
 class FocusGuardAccessibilityService : AccessibilityService() {
@@ -13,12 +17,6 @@ class FocusGuardAccessibilityService : AccessibilityService() {
   @Volatile
   private var lastLaunchElapsedMs: Long = 0L
 
-  @Volatile
-  private var cachedImePackage: String? = null
-
-  @Volatile
-  private var cachedImeCheckedAtMs: Long = 0L
-
   override fun onAccessibilityEvent(event: AccessibilityEvent?) {
     if (event == null) return
     if (event.eventType != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) return
@@ -27,14 +25,15 @@ class FocusGuardAccessibilityService : AccessibilityService() {
     val packageName = rawPackage.toString()
     if (packageName.isEmpty()) return
 
-    // Never block Northstar itself, Android system UI, or the blocker activity.
-    if (FocusGuardStore.isPackageHardExempt(this, packageName)) return
-
     val className = event.className?.toString()
     if (className == FocusGuardBlockerActivity::class.java.name) return
 
-    // Never block the active keyboard/IME so users can always type Break Glass confirmation.
-    if (isActiveInputMethod(packageName)) return
+    // Do not trigger while screen is off, lock screen is showing, or user is in a phone/VoIP call.
+    if (!isScreenInteractiveAndUnlocked()) return
+    if (isDeviceInCall()) return
+
+    // Never block Northstar itself, system essentials, launchers, dialers, or any enabled IME.
+    if (FocusGuardStore.isPackageHardExempt(this, packageName)) return
 
     val nowMs = System.currentTimeMillis()
     if (!FocusGuardStore.shouldBlockPackage(this, packageName, nowMs)) return
@@ -75,25 +74,33 @@ class FocusGuardAccessibilityService : AccessibilityService() {
     super.onDestroy()
   }
 
-  private fun isActiveInputMethod(packageName: String): Boolean {
-    val nowElapsed = SystemClock.elapsedRealtime()
-    if (cachedImePackage == null || (nowElapsed - cachedImeCheckedAtMs) > IME_CACHE_MS) {
-      cachedImeCheckedAtMs = nowElapsed
-      cachedImePackage = try {
-        val defaultIme = Settings.Secure.getString(
-          contentResolver,
-          Settings.Secure.DEFAULT_INPUT_METHOD
-        )
-        defaultIme?.substringBefore('/')
-      } catch (_: Throwable) {
-        null
-      }
+  private fun isScreenInteractiveAndUnlocked(): Boolean {
+    val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
+    if (pm != null && !pm.isInteractive) return false
+    val km = getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+    if (km != null && km.isKeyguardLocked) return false
+    return true
+  }
+
+  private fun isDeviceInCall(): Boolean {
+    try {
+      val telecom = getSystemService(Context.TELECOM_SERVICE) as? TelecomManager
+      if (telecom != null && telecom.isInCall) return true
+    } catch (_: SecurityException) {
+      // READ_PHONE_STATE is not requested; fall through to AudioManager mode check.
+    } catch (_: Throwable) {
     }
-    return cachedImePackage != null && packageName == cachedImePackage
+    return try {
+      val am = getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return false
+      am.mode == AudioManager.MODE_IN_CALL ||
+        am.mode == AudioManager.MODE_IN_COMMUNICATION ||
+        am.mode == AudioManager.MODE_RINGTONE
+    } catch (_: Throwable) {
+      false
+    }
   }
 
   companion object {
     private const val DEBOUNCE_MS = 450L
-    private const val IME_CACHE_MS = 30_000L
   }
 }

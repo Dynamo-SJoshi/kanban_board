@@ -11,15 +11,13 @@ import {
   View,
 } from 'react-native'
 import { SafeAreaView } from 'react-native-safe-area-context'
-import {
-  CheckCircle2,
-  Eye,
-  EyeOff,
-  KeyRound,
-  Lock,
-  LockKeyhole,
-  Mail,
-} from 'lucide-react-native'
+import CheckCircle2 from 'lucide-react-native/icons/check-circle-2'
+import Eye from 'lucide-react-native/icons/eye'
+import EyeOff from 'lucide-react-native/icons/eye-off'
+import KeyRound from 'lucide-react-native/icons/key-round'
+import Lock from 'lucide-react-native/icons/lock'
+import LockKeyhole from 'lucide-react-native/icons/lock-keyhole'
+import Mail from 'lucide-react-native/icons/mail'
 import Svg, { Path } from 'react-native-svg'
 import { supabase } from '../lib/supabase'
 import { getFriendlyAuthError } from '../lib/authErrors'
@@ -85,6 +83,7 @@ export function AuthScreen({
   const [error, setError] = useState('')
 
   async function handlePasswordAuth() {
+    if (isSubmitting) return
     setMessage('')
     setError('')
 
@@ -125,6 +124,7 @@ export function AuthScreen({
   }
 
   async function handleForgotPassword() {
+    if (isSubmitting) return
     setMessage('')
     setError('')
 
@@ -151,6 +151,7 @@ export function AuthScreen({
   }
 
   async function handleUpdatePassword() {
+    if (isSubmitting) return
     setMessage('')
     setError('')
 
@@ -183,6 +184,7 @@ export function AuthScreen({
   }
 
   async function handleMagicLink() {
+    if (isSubmitting) return
     setMessage('')
     setError('')
 
@@ -534,6 +536,7 @@ export function AuthScreen({
                 <Pressable
                   onPress={() => {
                     setAuthMode('signin')
+                    setShowPassword(false)
                     setMessage('')
                     setError('')
                   }}
@@ -555,6 +558,7 @@ export function AuthScreen({
                         key={mode}
                         onPress={() => {
                           setAuthMode(mode)
+                          setShowPassword(false)
                           setMessage('')
                           setError('')
                         }}
@@ -620,6 +624,7 @@ export function AuthScreen({
                       <Pressable
                         onPress={() => {
                           setAuthMode('forgot')
+                          setShowPassword(false)
                           setMessage('')
                           setError('')
                         }}

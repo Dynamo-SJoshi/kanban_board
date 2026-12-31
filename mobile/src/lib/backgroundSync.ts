@@ -2,8 +2,20 @@ import { Platform } from 'react-native'
 import * as TaskManager from 'expo-task-manager'
 import * as BackgroundTask from 'expo-background-task'
 import { isSupabaseConfigured, supabase } from './supabase'
-import { loadCachedBoard } from './offlineStore'
-import { drainNativeNotificationActions } from './focusGuard'
+import {
+  applyOutboxToColumns,
+  applyTempIdMapToColumns,
+  loadCachedBoard,
+  loadOutbox,
+  loadTempIdMap,
+  saveCachedBoard,
+} from './offlineStore'
+import {
+  drainNativeNotificationActions,
+  loadFocusGuardConfig,
+  migrateLocalFocusIds,
+  syncFocusGuardSnapshot,
+} from './focusGuard'
 import { flushOutbox } from './syncEngine'
 
 export const BACKGROUND_SYNC_TASK_NAME = 'NORTHSTAR_OFFLINE_SYNC'
@@ -23,15 +35,57 @@ if (Platform.OS !== 'web' && !TaskManager.isTaskDefined(BACKGROUND_SYNC_TASK_NAM
         return BackgroundTask.BackgroundTaskResult.Success
       }
 
-      // Drain any native notification actions (+25%, Done, Snooze, Break Glass)
+      // 1. Drain any native notification actions (+25%, Done, Snooze, Break Glass)
       // into the offline outbox BEFORE flushing to Supabase so shade actions sync
       // even when the app is completely closed or killed.
       const cachedBoard = await loadCachedBoard(userId)
-      await drainNativeNotificationActions(userId, cachedBoard?.columns ?? [])
+      const drained = await drainNativeNotificationActions(userId, cachedBoard?.columns ?? [])
 
+      // 2. Flush queued offline mutations to Supabase.
       const result = await flushOutbox(userId)
 
-      if (result.remainingCount > 0 && result.skippedOffline) {
+      // 3. Migrate local Focus Guard keys for any offline-created cards that
+      // just received real Supabase UUIDs during this background flush.
+      const localState =
+        Object.keys(result.idMap).length > 0
+          ? await migrateLocalFocusIds(userId, result.idMap)
+          : {
+              localDueTimes: drained.localDueTimes,
+              overrides: drained.overrides,
+            }
+
+      // 4. Refresh cached board snapshot and native Focus Guard alarms/locks so
+      // closed-app actions immediately stay consistent across restarts.
+      if (cachedBoard) {
+        const [liveOutbox, remainingTempMap] = await Promise.all([
+          loadOutbox(userId),
+          loadTempIdMap(userId),
+        ])
+        const combinedMap = { ...remainingTempMap, ...result.idMap }
+        const mappedCols = applyTempIdMapToColumns(cachedBoard.columns, combinedMap)
+        const nextColumns = applyOutboxToColumns(mappedCols, liveOutbox)
+
+        await saveCachedBoard(userId, {
+          boardId: cachedBoard.boardId,
+          columns: nextColumns,
+          earlyCompletionsCount:
+            result.latestEarlyCount ?? cachedBoard.earlyCompletionsCount,
+        })
+
+        const focusConfig = await loadFocusGuardConfig()
+        await syncFocusGuardSnapshot({
+          userId,
+          config: focusConfig,
+          columns: nextColumns,
+          localDueTimes: localState.localDueTimes,
+          overrides: localState.overrides,
+        })
+      }
+
+      // Return Failed only when retryable work remains (offline or bounded
+      // retry still pending). Permanent non-network drops already cleared their
+      // bad op and return Success so WorkManager does not spin needlessly.
+      if (result.remainingCount > 0) {
         return BackgroundTask.BackgroundTaskResult.Failed
       }
       return BackgroundTask.BackgroundTaskResult.Success

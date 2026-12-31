@@ -51,7 +51,6 @@ export interface NativeFocusTask {
   dueDate: string;
   dueTime: string;
   progress: string;
-  description?: string;
   classification: string;
   snoozedUntilMs?: number;
   cancelledLocally?: boolean;

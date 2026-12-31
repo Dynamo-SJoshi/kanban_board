@@ -91,6 +91,7 @@ export default async () => {
         .select("id, owner_id, title, due, description, classification")
         .not("due", "is", null)
         .lte("due", today)
+        .order("id", { ascending: true })
         .range(from, from + PAGE_SIZE - 1);
 
       if (cardsError) throw cardsError;
@@ -115,6 +116,7 @@ export default async () => {
       const { data: page, error: subsError } = await supabase
         .from("push_subscriptions")
         .select("user_id, subscription")
+        .order("user_id", { ascending: true })
         .range(from, from + PAGE_SIZE - 1);
 
       if (subsError) throw subsError;

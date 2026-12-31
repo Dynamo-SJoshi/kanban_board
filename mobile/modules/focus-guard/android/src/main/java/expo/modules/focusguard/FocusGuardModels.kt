@@ -15,23 +15,82 @@ internal val PROGRESS_STEPS: List<String> = listOf(
 
 internal fun JSONObject.optNonNullString(key: String): String? {
   if (!has(key) || isNull(key)) return null
-  val raw = optString(key, "")
-  return raw.ifEmpty { null }
+  val raw = opt(key)
+  return if (raw is String && raw.isNotEmpty()) raw else null
+}
+
+internal fun JSONObject.optStrictInt(key: String, fallback: Int): Int {
+  if (!has(key) || isNull(key)) return fallback
+  val raw = opt(key)
+  return when (raw) {
+    is Number -> {
+      val d = raw.toDouble()
+      if (d.isFinite()) Math.round(d).toInt() else fallback
+    }
+    is String -> raw.trim().toIntOrNull() ?: fallback
+    else -> fallback
+  }
+}
+
+internal fun JSONObject.optStrictLong(key: String, fallback: Long): Long {
+  if (!has(key) || isNull(key)) return fallback
+  val raw = opt(key)
+  return when (raw) {
+    is Number -> {
+      val d = raw.toDouble()
+      if (d.isFinite()) raw.toLong() else fallback
+    }
+    is String -> raw.trim().toLongOrNull() ?: fallback
+    else -> fallback
+  }
+}
+
+internal fun JSONObject.optStrictBoolean(key: String, fallback: Boolean): Boolean {
+  if (!has(key) || isNull(key)) return fallback
+  val raw = opt(key)
+  return when (raw) {
+    is Boolean -> raw
+    is String -> when (raw.trim().lowercase(Locale.US)) {
+      "true" -> true
+      "false" -> false
+      else -> fallback
+    }
+    else -> fallback
+  }
 }
 
 internal fun JSONObject.optNullableLong(key: String): Long? {
   if (!has(key) || isNull(key)) return null
-  return optLong(key)
+  val raw = opt(key)
+  return when (raw) {
+    is Number -> if (raw.toDouble().isFinite()) raw.toLong() else null
+    is String -> raw.trim().toLongOrNull()
+    else -> null
+  }
 }
 
 internal fun JSONObject.optNullableBoolean(key: String): Boolean? {
   if (!has(key) || isNull(key)) return null
-  return optBoolean(key)
+  val raw = opt(key)
+  return when (raw) {
+    is Boolean -> raw
+    is String -> when (raw.trim().lowercase(Locale.US)) {
+      "true" -> true
+      "false" -> false
+      else -> null
+    }
+    else -> null
+  }
 }
 
 internal fun JSONObject.optNullableInt(key: String): Int? {
   if (!has(key) || isNull(key)) return null
-  return optInt(key)
+  val raw = opt(key)
+  return when (raw) {
+    is Number -> if (raw.toDouble().isFinite()) Math.round(raw.toDouble()).toInt() else null
+    is String -> raw.trim().toIntOrNull()
+    else -> null
+  }
 }
 
 data class FocusTimers(
@@ -58,18 +117,19 @@ data class FocusTimers(
   }
 
   companion object {
+    // Clamp ranges match mobile/src/lib/focusGuardRules.ts normalizeFocusTimers() verbatim.
     fun fromJson(obj: JSONObject?): FocusTimers {
       if (obj == null) return FocusTimers()
       return FocusTimers(
-        lockOffsetMinutes = obj.optInt("lockOffsetMinutes", 0).coerceIn(0, 120),
-        earlyCheckInMinutes = obj.optInt("earlyCheckInMinutes", 60).coerceIn(5, 360),
-        midCheckInMinutes = obj.optInt("midCheckInMinutes", 30).coerceIn(5, 240),
-        warningCount = obj.optInt("warningCount", 2).coerceIn(0, 6),
-        warningIntervalMinutes = obj.optInt("warningIntervalMinutes", 5).coerceIn(1, 60),
-        snoozeMinutes = obj.optInt("snoozeMinutes", 15).coerceIn(1, 120),
-        breakGlassCooldownSeconds = obj.optInt("breakGlassCooldownSeconds", 45).coerceIn(10, 300),
-        urgentPassMinutes = obj.optInt("urgentPassMinutes", 10).coerceIn(1, 60),
-        maxUrgentPassesPerDay = obj.optInt("maxUrgentPassesPerDay", 2).coerceIn(0, 10)
+        lockOffsetMinutes = obj.optStrictInt("lockOffsetMinutes", 0).coerceIn(0, 60),
+        earlyCheckInMinutes = obj.optStrictInt("earlyCheckInMinutes", 60).coerceIn(15, 180),
+        midCheckInMinutes = obj.optStrictInt("midCheckInMinutes", 30).coerceIn(10, 90),
+        warningCount = obj.optStrictInt("warningCount", 2).coerceIn(1, 4),
+        warningIntervalMinutes = obj.optStrictInt("warningIntervalMinutes", 5).coerceIn(2, 15),
+        snoozeMinutes = obj.optStrictInt("snoozeMinutes", 15).coerceIn(5, 60),
+        breakGlassCooldownSeconds = obj.optStrictInt("breakGlassCooldownSeconds", 45).coerceIn(15, 180),
+        urgentPassMinutes = obj.optStrictInt("urgentPassMinutes", 10).coerceIn(5, 30),
+        maxUrgentPassesPerDay = obj.optStrictInt("maxUrgentPassesPerDay", 2).coerceIn(1, 5)
       )
     }
   }
@@ -82,11 +142,11 @@ data class FocusTaskSnapshot(
   val dueDate: String,
   val dueTime: String,
   val progress: String,
-  val description: String? = null,
   val classification: String = "normal",
   val snoozedUntilMs: Long? = null,
   val cancelledLocally: Boolean? = null
 ) {
+  // Never persist or transmit task description in native Focus Guard storage.
   fun toJson(): JSONObject = JSONObject().apply {
     put("id", id)
     put("title", title)
@@ -94,7 +154,6 @@ data class FocusTaskSnapshot(
     put("dueDate", dueDate)
     put("dueTime", dueTime)
     put("progress", progress)
-    if (description != null) put("description", description)
     put("classification", classification)
     if (snoozedUntilMs != null) put("snoozedUntilMs", snoozedUntilMs)
     if (cancelledLocally != null) put("cancelledLocally", cancelledLocally)
@@ -107,13 +166,12 @@ data class FocusTaskSnapshot(
       val dueTime = obj.optNonNullString("dueTime") ?: return null
       return FocusTaskSnapshot(
         id = id,
-        title = obj.optString("title", "Untitled Task"),
-        columnTitle = obj.optString("columnTitle", ""),
+        title = obj.optNonNullString("title") ?: "Untitled Task",
+        columnTitle = obj.optNonNullString("columnTitle") ?: "",
         dueDate = dueDate,
         dueTime = dueTime,
-        progress = obj.optString("progress", "Yet to be started"),
-        description = obj.optNonNullString("description"),
-        classification = obj.optString("classification", "normal"),
+        progress = obj.optNonNullString("progress") ?: "Yet to be started",
+        classification = obj.optNonNullString("classification") ?: "normal",
         snoozedUntilMs = obj.optNullableLong("snoozedUntilMs"),
         cancelledLocally = obj.optNullableBoolean("cancelledLocally")
       )
@@ -153,7 +211,8 @@ data class NativeFocusSnapshot(
         val blockedArr = obj.optJSONArray("blockedPackages")
         if (blockedArr != null) {
           for (i in 0 until blockedArr.length()) {
-            val pkg = blockedArr.optString(i, "").trim()
+            val item = blockedArr.opt(i)
+            val pkg = if (item is String) item.trim() else ""
             if (pkg.isNotEmpty() && !blocked.contains(pkg)) blocked.add(pkg)
           }
         }
@@ -161,7 +220,8 @@ data class NativeFocusSnapshot(
         val allowedArr = obj.optJSONArray("allowedPackages")
         if (allowedArr != null) {
           for (i in 0 until allowedArr.length()) {
-            val pkg = allowedArr.optString(i, "").trim()
+            val item = allowedArr.opt(i)
+            val pkg = if (item is String) item.trim() else ""
             if (pkg.isNotEmpty() && !allowed.contains(pkg)) allowed.add(pkg)
           }
         }
@@ -174,14 +234,14 @@ data class NativeFocusSnapshot(
           }
         }
         NativeFocusSnapshot(
-          version = obj.optInt("version", 1),
-          userId = obj.optString("userId", ""),
-          enabled = obj.optBoolean("enabled", false),
+          version = obj.optStrictInt("version", 1),
+          userId = obj.optNonNullString("userId") ?: "",
+          enabled = obj.optStrictBoolean("enabled", false),
           blockedPackages = blocked,
           allowedPackages = allowed,
           timers = FocusTimers.fromJson(obj.optJSONObject("timers")),
           tasks = tasks,
-          updatedAtMs = obj.optLong("updatedAtMs", 0L)
+          updatedAtMs = obj.optStrictLong("updatedAtMs", 0L)
         )
       } catch (_: Throwable) {
         null
@@ -224,7 +284,7 @@ data class PendingNativeAction(
       val type = obj.optNonNullString("type") ?: return null
       return PendingNativeAction(
         id = id,
-        userId = obj.optString("userId", ""),
+        userId = obj.optNonNullString("userId") ?: "",
         cardId = cardId,
         type = type,
         newProgress = obj.optNonNullString("newProgress"),
@@ -233,7 +293,7 @@ data class PendingNativeAction(
         newDueTime = obj.optNonNullString("newDueTime"),
         wasBeforeTarget = obj.optNullableBoolean("wasBeforeTarget"),
         reason = obj.optNonNullString("reason"),
-        createdAtMs = obj.optLong("createdAtMs", 0L)
+        createdAtMs = obj.optStrictLong("createdAtMs", 0L)
       )
     }
   }
@@ -266,11 +326,11 @@ data class BypassLogEntry(
       val action = obj.optNonNullString("action") ?: return null
       return BypassLogEntry(
         id = id,
-        timestampMs = obj.optLong("timestampMs", 0L),
-        packageName = obj.optString("packageName", ""),
-        appLabel = obj.optString("appLabel", ""),
+        timestampMs = obj.optStrictLong("timestampMs", 0L),
+        packageName = obj.optNonNullString("packageName") ?: "",
+        appLabel = obj.optNonNullString("appLabel") ?: "",
         action = action,
-        reason = obj.optString("reason", ""),
+        reason = obj.optNonNullString("reason") ?: "",
         taskTitle = obj.optNonNullString("taskTitle"),
         durationMinutes = obj.optNullableInt("durationMinutes")
       )
@@ -300,15 +360,15 @@ data class ActivePass(
       if (raw.isNullOrBlank()) return null
       return try {
         val obj = JSONObject(raw)
-        val expiresAtMs = obj.optLong("expiresAtMs", 0L)
+        val expiresAtMs = obj.optStrictLong("expiresAtMs", 0L)
         if (expiresAtMs <= 0L) return null
         ActivePass(
-          packageName = obj.optString("packageName", ""),
-          appLabel = obj.optString("appLabel", ""),
-          reason = obj.optString("reason", ""),
-          startedAtMs = obj.optLong("startedAtMs", 0L),
+          packageName = obj.optNonNullString("packageName") ?: "",
+          appLabel = obj.optNonNullString("appLabel") ?: "",
+          reason = obj.optNonNullString("reason") ?: "",
+          startedAtMs = obj.optStrictLong("startedAtMs", 0L),
           expiresAtMs = expiresAtMs,
-          durationMinutes = obj.optInt("durationMinutes", 0)
+          durationMinutes = obj.optStrictInt("durationMinutes", 0)
         )
       } catch (_: Throwable) {
         null
@@ -346,7 +406,7 @@ data class LocalTaskOverride(
         cancelledLocally = obj.optNullableBoolean("cancelledLocally"),
         dueDate = obj.optNonNullString("dueDate"),
         dueTime = obj.optNonNullString("dueTime"),
-        updatedAtMs = obj.optLong("updatedAtMs", 0L)
+        updatedAtMs = obj.optStrictLong("updatedAtMs", 0L)
       )
     }
   }
@@ -386,12 +446,27 @@ internal object FocusTimeUtils {
 
     if (month !in 1..12 || day !in 1..31 || hour !in 0..23 || minute !in 0..59) return null
 
+    // Validate the calendar date strictly (e.g. reject 2026-02-31).
+    val dateCheck = Calendar.getInstance()
+    dateCheck.set(Calendar.YEAR, year)
+    dateCheck.set(Calendar.MONTH, month - 1)
+    dateCheck.set(Calendar.DAY_OF_MONTH, 1)
+    val maxDay = dateCheck.getActualMaximum(Calendar.DAY_OF_MONTH)
+    if (day > maxDay) return null
+
     val cal = Calendar.getInstance()
     cal.isLenient = false
     return try {
       cal.set(year, month - 1, day, hour, minute, 0)
       cal.set(Calendar.MILLISECOND, 0)
       cal.timeInMillis
+    } catch (_: IllegalArgumentException) {
+      // Handle DST spring-forward gap (valid date & hour/min, nonexistent wall-clock instant).
+      val lenient = Calendar.getInstance()
+      lenient.isLenient = true
+      lenient.set(year, month - 1, day, hour, minute, 0)
+      lenient.set(Calendar.MILLISECOND, 0)
+      lenient.timeInMillis
     } catch (_: Throwable) {
       null
     }

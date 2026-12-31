@@ -29,6 +29,8 @@ internal object TaskAlarmScheduler {
   const val EXTRA_WARNING_INDEX = "extra_warning_index"
 
   private const val MAX_WARNING_SLOTS = 6
+  // Keep total scheduled alarms safely below Android's 500-alarm per-app ceiling.
+  private const val MAX_TOTAL_ALARMS = 400
 
   fun ensureChannels(context: Context) {
     if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
@@ -79,25 +81,37 @@ internal object TaskAlarmScheduler {
     val effectiveTasks = FocusGuardStore.getEffectiveTasks(context, snapshot)
     val nextScheduledIds = mutableSetOf<String>()
 
-    for (task in effectiveTasks) {
-      // Clear previous alarms for this task before re-scheduling fresh times.
-      cancelTaskAlarms(context, am, task.id)
+    // Cancel all existing alarms for current & previously known tasks first.
+    val allKnownIds = previouslyScheduled + effectiveTasks.map { it.id }
+    allKnownIds.forEach { id -> cancelTaskAlarms(context, am, id) }
 
+    // Prioritize soonest-due tasks so we stay safely under Android's 500-alarm cap.
+    val prioritized = effectiveTasks.sortedBy { task ->
+      if (task.snoozedUntilMs != null && task.snoozedUntilMs > nowMs) {
+        task.snoozedUntilMs
+      } else {
+        FocusTimeUtils.computeScheduleTimes(task.dueDate, task.dueTime, snapshot.timers)?.lockAtMs
+          ?: Long.MAX_VALUE
+      }
+    }
+
+    var scheduledAlarmCount = 0
+
+    for (task in prioritized) {
       if (FocusTimeUtils.isDoneProgress(task.progress) || task.cancelledLocally == true) {
         dismissTaskNotification(context, task.id)
         continue
       }
 
+      if (scheduledAlarmCount >= MAX_TOTAL_ALARMS) {
+        break
+      }
+
       if (task.snoozedUntilMs != null && task.snoozedUntilMs > nowMs) {
-        scheduleAlarm(
-          context,
-          am,
-          task.id,
-          ACTION_SNOOZE_WAKEUP,
-          0,
-          task.snoozedUntilMs
-        )
-        nextScheduledIds.add(task.id)
+        if (scheduleAlarm(context, am, task.id, ACTION_SNOOZE_WAKEUP, 0, task.snoozedUntilMs)) {
+          scheduledAlarmCount++
+          nextScheduledIds.add(task.id)
+        }
         continue
       }
 
@@ -106,37 +120,42 @@ internal object TaskAlarmScheduler {
 
       var scheduledAny = false
 
-      if (times.earlyCheckInAtMs > nowMs) {
-        scheduleAlarm(context, am, task.id, ACTION_EARLY_CHECKIN, 0, times.earlyCheckInAtMs)
-        scheduledAny = true
-      }
-
-      if (times.midCheckInAtMs > nowMs && times.midCheckInAtMs != times.earlyCheckInAtMs) {
-        scheduleAlarm(context, am, task.id, ACTION_MID_CHECKIN, 0, times.midCheckInAtMs)
-        scheduledAny = true
-      }
-
-      times.warningTimesMs.forEachIndexed { index, warningAtMs ->
-        if (warningAtMs > nowMs) {
-          scheduleAlarm(context, am, task.id, ACTION_WARNING, index, warningAtMs)
+      if (scheduledAlarmCount < MAX_TOTAL_ALARMS && times.earlyCheckInAtMs > nowMs) {
+        if (scheduleAlarm(context, am, task.id, ACTION_EARLY_CHECKIN, 0, times.earlyCheckInAtMs)) {
+          scheduledAlarmCount++
           scheduledAny = true
         }
       }
 
-      if (times.lockAtMs > nowMs) {
-        scheduleAlarm(context, am, task.id, ACTION_LOCK_CHECK, 0, times.lockAtMs)
-        scheduledAny = true
+      if (scheduledAlarmCount < MAX_TOTAL_ALARMS &&
+        times.midCheckInAtMs > nowMs &&
+        times.midCheckInAtMs != times.earlyCheckInAtMs
+      ) {
+        if (scheduleAlarm(context, am, task.id, ACTION_MID_CHECKIN, 0, times.midCheckInAtMs)) {
+          scheduledAlarmCount++
+          scheduledAny = true
+        }
+      }
+
+      times.warningTimesMs.forEachIndexed { index, warningAtMs ->
+        if (scheduledAlarmCount < MAX_TOTAL_ALARMS && warningAtMs > nowMs) {
+          if (scheduleAlarm(context, am, task.id, ACTION_WARNING, index, warningAtMs)) {
+            scheduledAlarmCount++
+            scheduledAny = true
+          }
+        }
+      }
+
+      if (scheduledAlarmCount < MAX_TOTAL_ALARMS && times.lockAtMs > nowMs) {
+        if (scheduleAlarm(context, am, task.id, ACTION_LOCK_CHECK, 0, times.lockAtMs)) {
+          scheduledAlarmCount++
+          scheduledAny = true
+        }
       }
 
       if (scheduledAny) {
         nextScheduledIds.add(task.id)
       }
-    }
-
-    // Cancel alarms for tasks removed from the snapshot.
-    val removedIds = previouslyScheduled - nextScheduledIds
-    removedIds.forEach { oldId ->
-      cancelTaskAlarms(context, am, oldId)
     }
 
     FocusGuardStore.saveScheduledTaskIds(context, nextScheduledIds)
@@ -173,10 +192,11 @@ internal object TaskAlarmScheduler {
   fun scheduleSnoozeWakeup(context: Context, cardId: String, snoozeUntilMs: Long) {
     val am = context.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
     cancelTaskAlarms(context, am, cardId)
-    scheduleAlarm(context, am, cardId, ACTION_SNOOZE_WAKEUP, 0, snoozeUntilMs)
-    val ids = FocusGuardStore.getScheduledTaskIds(context).toMutableSet()
-    ids.add(cardId)
-    FocusGuardStore.saveScheduledTaskIds(context, ids)
+    if (scheduleAlarm(context, am, cardId, ACTION_SNOOZE_WAKEUP, 0, snoozeUntilMs)) {
+      val ids = FocusGuardStore.getScheduledTaskIds(context).toMutableSet()
+      ids.add(cardId)
+      FocusGuardStore.saveScheduledTaskIds(context, ids)
+    }
   }
 
   private fun scheduleAlarm(
@@ -186,10 +206,10 @@ internal object TaskAlarmScheduler {
     action: String,
     warningIndex: Int,
     triggerAtMs: Long
-  ) {
+  ): Boolean {
     val pi = buildBroadcastPendingIntent(context, cardId, action, warningIndex, noCreate = false)
-      ?: return
-    try {
+      ?: return false
+    return try {
       if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
         if (am.canScheduleExactAlarms()) {
           am.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAtMs, pi)
@@ -201,12 +221,21 @@ internal object TaskAlarmScheduler {
       } else {
         am.setExact(AlarmManager.RTC_WAKEUP, triggerAtMs, pi)
       }
+      true
     } catch (_: SecurityException) {
-      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-        am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAtMs, pi)
-      } else {
-        am.set(AlarmManager.RTC_WAKEUP, triggerAtMs, pi)
+      try {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+          am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAtMs, pi)
+        } else {
+          am.set(AlarmManager.RTC_WAKEUP, triggerAtMs, pi)
+        }
+        true
+      } catch (_: Throwable) {
+        false
       }
+    } catch (_: IllegalStateException) {
+      // Android 500-alarm ceiling or restricted background state; fail safe.
+      false
     }
   }
 
@@ -252,8 +281,7 @@ internal object TaskAlarmScheduler {
       }
     }
 
-    val smallIcon = context.applicationInfo.icon.takeIf { it != 0 }
-      ?: android.R.drawable.ic_lock_idle_alarm
+    val smallIcon = resolveSmallNotificationIcon(context)
 
     val contentIntent = context.packageManager.getLaunchIntentForPackage(context.packageName)
     val contentPi = if (contentIntent != null) {
@@ -304,6 +332,17 @@ internal object TaskAlarmScheduler {
     } catch (_: SecurityException) {
       // POST_NOTIFICATIONS not granted on Android 13+; fail silently.
     }
+  }
+
+  private fun resolveSmallNotificationIcon(context: Context): Int {
+    val resId = try {
+      context.resources.getIdentifier("notification_icon", "drawable", context.packageName)
+    } catch (_: Throwable) {
+      0
+    }
+    if (resId != 0) return resId
+    return context.applicationInfo.icon.takeIf { it != 0 }
+      ?: android.R.drawable.ic_lock_idle_alarm
   }
 
   fun dismissTaskNotification(context: Context, cardId: String) {

@@ -7,9 +7,13 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.ColorFilter
 import android.graphics.Paint
+import android.graphics.Path
+import android.graphics.PixelFormat
 import android.graphics.RectF
 import android.graphics.Typeface
+import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.os.Bundle
@@ -31,6 +35,8 @@ import android.view.ViewGroup
 import android.view.WindowManager
 import android.widget.Button
 import android.widget.EditText
+import android.widget.FrameLayout
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
@@ -129,7 +135,6 @@ class FocusGuardBlockerActivity : Activity() {
   override fun onCreate(savedInstanceState: Bundle?) {
     super.onCreate(savedInstanceState)
 
-    window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
     @Suppress("DEPRECATION")
     window.statusBarColor = COLOR_BG
     @Suppress("DEPRECATION")
@@ -163,21 +168,24 @@ class FocusGuardBlockerActivity : Activity() {
       )
     )
 
-    // Safe system-bar inset handling for Android 15/16 edge-to-edge
+    // Safe system-bar, cutout, and IME inset handling for Android 15/16 edge-to-edge
     scroll.setOnApplyWindowInsetsListener { view, insets ->
-      val top = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-        insets.getInsets(android.view.WindowInsets.Type.systemBars()).top
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+        val bars = insets.getInsets(
+          android.view.WindowInsets.Type.systemBars() or
+            android.view.WindowInsets.Type.displayCutout() or
+            android.view.WindowInsets.Type.ime()
+        )
+        view.setPadding(bars.left, bars.top, bars.right, bars.bottom)
       } else {
         @Suppress("DEPRECATION")
-        insets.systemWindowInsetTop
+        view.setPadding(
+          insets.systemWindowInsetLeft,
+          insets.systemWindowInsetTop,
+          insets.systemWindowInsetRight,
+          insets.systemWindowInsetBottom
+        )
       }
-      val bottom = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-        insets.getInsets(android.view.WindowInsets.Type.systemBars()).bottom
-      } else {
-        @Suppress("DEPRECATION")
-        insets.systemWindowInsetBottom
-      }
-      view.setPadding(0, top, 0, bottom)
       insets
     }
 
@@ -186,15 +194,33 @@ class FocusGuardBlockerActivity : Activity() {
     render()
   }
 
-  override fun onNewIntent(intent: Intent?) {
+  override fun onNewIntent(intent: Intent) {
     super.onNewIntent(intent)
-    if (intent == null) return
     setIntent(intent)
+    // Do not disrupt or overwrite an in-progress Break Glass cooldown/form on stray events.
+    val inActiveBreakGlassFlow =
+      stage == Stage.COOLDOWN ||
+        stage == Stage.EXTRA_WAIT ||
+        stage == Stage.REASON ||
+        stage == Stage.CONFIRM_CANCEL ||
+        stage == Stage.URGENT_FORM
+    if (inActiveBreakGlassFlow) {
+      loadCurrentLockState()
+      if (!isTestMode && lockingTasks.isEmpty()) {
+        pauseCountdown()
+        clearKeepScreenOn()
+        finish()
+      }
+      return
+    }
+
     val prevPkg = blockedPackage
     readIntentExtras(intent)
     loadCurrentLockState()
 
     if (!isTestMode && lockingTasks.isEmpty()) {
+      pauseCountdown()
+      clearKeepScreenOn()
       finish()
       return
     }
@@ -215,20 +241,27 @@ class FocusGuardBlockerActivity : Activity() {
     super.onResume()
     isResumedState = true
     isScreenInteractive = checkScreenInteractive()
-    if (stage == Stage.LOCKED && !isTestMode) {
+    if (!isTestMode && stage != Stage.PASS_GRANTED) {
+      val prevCount = lockingTasks.size
       loadCurrentLockState()
       if (lockingTasks.isEmpty()) {
+        pauseCountdown()
+        clearKeepScreenOn()
         finish()
         return
       }
-      render()
+      if (stage == Stage.LOCKED || lockingTasks.size != prevCount) {
+        render()
+      }
     }
+    updateKeepScreenOnFlag()
     resumeCountdownIfNeeded()
   }
 
   override fun onPause() {
     isResumedState = false
     pauseCountdown()
+    clearKeepScreenOn()
     super.onPause()
   }
 
@@ -239,6 +272,7 @@ class FocusGuardBlockerActivity : Activity() {
 
   override fun onDestroy() {
     pauseCountdown()
+    clearKeepScreenOn()
     unregisterScreenReceiver()
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
       val cb = backInvokedCallback as? OnBackInvokedCallback
@@ -393,10 +427,23 @@ class FocusGuardBlockerActivity : Activity() {
 
   // --- Rendering ---
 
+  private fun updateKeepScreenOnFlag() {
+    if (stage == Stage.COOLDOWN || stage == Stage.EXTRA_WAIT) {
+      window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+    } else {
+      window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+    }
+  }
+
+  private fun clearKeepScreenOn() {
+    window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+  }
+
   private fun render() {
     rootContainer.removeAllViews()
     countdownRing = null
     countdownText = null
+    updateKeepScreenOnFlag()
 
     when (stage) {
       Stage.LOCKED -> renderLocked()
@@ -528,9 +575,29 @@ class FocusGuardBlockerActivity : Activity() {
         ViewGroup.LayoutParams.WRAP_CONTENT
       )
     }
-    val ring = CountdownRingView(this, if (extraWait) COLOR_AMBER else COLOR_CYAN).apply {
+    val ringColor = if (extraWait) COLOR_AMBER else COLOR_CYAN
+    val ringFrame = FrameLayout(this).apply {
       layoutParams = LinearLayout.LayoutParams(dp(180), dp(180))
     }
+    val ring = CountdownRingView(this, ringColor).apply {
+      layoutParams = FrameLayout.LayoutParams(
+        ViewGroup.LayoutParams.MATCH_PARENT,
+        ViewGroup.LayoutParams.MATCH_PARENT
+      )
+    }
+    ringFrame.addView(ring)
+
+    val dangerIconResId = resources.getIdentifier("sentry_danger_icon", "drawable", packageName)
+    if (dangerIconResId != 0) {
+      val dangerIconView = ImageView(this).apply {
+        setImageResource(dangerIconResId)
+        setColorFilter(ringColor)
+        scaleType = ImageView.ScaleType.FIT_CENTER
+        layoutParams = FrameLayout.LayoutParams(dp(68), dp(68), Gravity.CENTER)
+      }
+      ringFrame.addView(dangerIconView)
+    }
+
     val timerLabel = TextView(this).apply {
       setTextColor(COLOR_TEXT)
       setTextSize(TypedValue.COMPLEX_UNIT_SP, 36f)
@@ -542,7 +609,7 @@ class FocusGuardBlockerActivity : Activity() {
     countdownText = timerLabel
     updateCountdownUi()
 
-    ringWrapper.addView(ring)
+    ringWrapper.addView(ringFrame)
     ringWrapper.addView(timerLabel)
     rootContainer.addView(ringWrapper)
 
@@ -765,6 +832,7 @@ class FocusGuardBlockerActivity : Activity() {
       reasonCard.addView(
         buildChoiceChip(reason, selectedUrgentReason == reason) {
           selectedUrgentReason = reason
+          lastInputLength = 0
           render()
         }
       )
@@ -772,6 +840,8 @@ class FocusGuardBlockerActivity : Activity() {
     }
     rootContainer.addView(reasonCard)
     addSpacer(rootContainer, 14)
+
+    lastInputLength = 0
 
     val phraseCard = buildCard()
     phraseCard.addView(buildCardTitle("Type this code exactly"))
@@ -830,7 +900,7 @@ class FocusGuardBlockerActivity : Activity() {
     ) {
       val typed = input.text.toString()
       if (typed != confirmationPhrase) {
-        errorText.text = "Code must match exactly (uppercase letters & digits, no spaces)."
+        errorText.text = "Code doesn't match. Please try again."
         errorText.visibility = View.VISIBLE
         return@buildPrimaryButton
       }
@@ -870,7 +940,7 @@ class FocusGuardBlockerActivity : Activity() {
         if (matches) {
           errorText.visibility = View.GONE
         } else if (currentLen == confirmationPhrase.length) {
-          errorText.text = "Case-sensitive mismatch. Check uppercase letters carefully."
+          errorText.text = "Code doesn't match. Please try again."
           errorText.visibility = View.VISIBLE
         } else {
           errorText.visibility = View.GONE
@@ -938,7 +1008,6 @@ class FocusGuardBlockerActivity : Activity() {
 
     val snap = snapshot ?: return
     val nowMs = System.currentTimeMillis()
-    var updatedTasks = snap.tasks
 
     for (task in targets) {
       val baseMs = maxOf(
@@ -946,14 +1015,20 @@ class FocusGuardBlockerActivity : Activity() {
         FocusTimeUtils.parseDueAtMs(task.dueDate, task.dueTime) ?: nowMs
       )
       val newDueMs = if (minutesToAdd < 0) {
-        // Tomorrow same time
-        val cal = Calendar.getInstance()
+        // Tomorrow same time-of-day (preserving original hour:minute even if >1 day overdue)
         val parsed = FocusTimeUtils.parseDueAtMs(task.dueDate, task.dueTime) ?: nowMs
-        cal.timeInMillis = parsed
+        val origCal = Calendar.getInstance().apply { timeInMillis = parsed }
+        val origHour = origCal.get(Calendar.HOUR_OF_DAY)
+        val origMinute = origCal.get(Calendar.MINUTE)
+        val cal = Calendar.getInstance().apply { timeInMillis = parsed }
         cal.add(Calendar.DAY_OF_YEAR, 1)
         if (cal.timeInMillis <= nowMs) {
           cal.timeInMillis = nowMs
           cal.add(Calendar.DAY_OF_YEAR, 1)
+          cal.set(Calendar.HOUR_OF_DAY, origHour)
+          cal.set(Calendar.MINUTE, origMinute)
+          cal.set(Calendar.SECOND, 0)
+          cal.set(Calendar.MILLISECOND, 0)
         }
         cal.timeInMillis
       } else {
@@ -963,29 +1038,12 @@ class FocusGuardBlockerActivity : Activity() {
       val newDate = FocusTimeUtils.formatDateYMD(newDueMs)
       val newTime = FocusTimeUtils.formatTimeHHMM(newDueMs)
 
-      FocusGuardStore.upsertOverride(
+      FocusGuardStore.applyPostponeUpdate(
         this,
-        LocalTaskOverride(
-          cardId = task.id,
-          dueDate = newDate,
-          dueTime = newTime,
-          snoozedUntilMs = null,
-          updatedAtMs = nowMs
-        ),
-        clearSnooze = true
-      )
-
-      updatedTasks = updatedTasks.map { existing ->
-        if (existing.id == task.id) {
-          existing.copy(dueDate = newDate, dueTime = newTime, snoozedUntilMs = null)
-        } else {
-          existing
-        }
-      }
-
-      FocusGuardStore.enqueuePendingAction(
-        this,
-        PendingNativeAction(
+        cardId = task.id,
+        newDate = newDate,
+        newTime = newTime,
+        action = PendingNativeAction(
           id = UUID.randomUUID().toString(),
           userId = snap.userId,
           cardId = task.id,
@@ -994,25 +1052,18 @@ class FocusGuardBlockerActivity : Activity() {
           newDueTime = newTime,
           reason = "Postponed $label via Break Glass",
           createdAtMs = nowMs
-        )
-      )
-
-      FocusGuardStore.appendBypassLog(
-        this,
-        packageName = blockedPackage,
-        appLabel = blockedAppLabel,
-        action = "postpone",
-        reason = "Postponed $label",
+        ),
+        bypassLogPackage = blockedPackage,
+        bypassLogAppLabel = blockedAppLabel,
+        bypassLogReason = "Postponed $label",
         taskTitle = task.title,
-        timestampMs = nowMs
+        nowMs = nowMs
       )
 
       TaskAlarmScheduler.dismissTaskNotification(this, task.id)
     }
 
-    val updatedSnapshot = snap.copy(tasks = updatedTasks)
-    snapshot = updatedSnapshot
-    FocusGuardStore.saveSnapshotInternal(this, updatedSnapshot)
+    snapshot = FocusGuardStore.getSnapshot(this)
     TaskAlarmScheduler.rescheduleAll(this)
 
     refreshOrUnlock()
@@ -1028,50 +1079,31 @@ class FocusGuardBlockerActivity : Activity() {
 
     val snap = snapshot ?: return
     val nowMs = System.currentTimeMillis()
-    var updatedTasks = snap.tasks
 
     for (task in targets) {
-      FocusGuardStore.upsertOverride(
+      FocusGuardStore.applyCancelUpdate(
         this,
-        LocalTaskOverride(
-          cardId = task.id,
-          cancelledLocally = true,
-          updatedAtMs = nowMs
-        )
-      )
-      updatedTasks = updatedTasks.map { existing ->
-        if (existing.id == task.id) existing.copy(cancelledLocally = true) else existing
-      }
-
-      FocusGuardStore.enqueuePendingAction(
-        this,
-        PendingNativeAction(
+        cardId = task.id,
+        action = PendingNativeAction(
           id = UUID.randomUUID().toString(),
           userId = snap.userId,
           cardId = task.id,
           type = "cancel",
           reason = "Dropped via Break Glass",
           createdAtMs = nowMs
-        )
-      )
-
-      FocusGuardStore.appendBypassLog(
-        this,
-        packageName = blockedPackage,
-        appLabel = blockedAppLabel,
-        action = "cancel",
-        reason = "Dropped task",
+        ),
+        bypassLogPackage = blockedPackage,
+        bypassLogAppLabel = blockedAppLabel,
+        bypassLogReason = "Dropped task",
         taskTitle = task.title,
-        timestampMs = nowMs
+        nowMs = nowMs
       )
 
       TaskAlarmScheduler.cancelTaskAlarms(this, task.id)
       TaskAlarmScheduler.dismissTaskNotification(this, task.id)
     }
 
-    val updatedSnapshot = snap.copy(tasks = updatedTasks)
-    snapshot = updatedSnapshot
-    FocusGuardStore.saveSnapshotInternal(this, updatedSnapshot)
+    snapshot = FocusGuardStore.getSnapshot(this)
 
     refreshOrUnlock()
   }
@@ -1166,8 +1198,8 @@ class FocusGuardBlockerActivity : Activity() {
       setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
       typeface = Typeface.DEFAULT_BOLD
       letterSpacing = 0.08f
-      setPadding(dp(12), dp(5), dp(12), dp(5))
-      background = roundedRect(bgColor, dp(999).toFloat(), textColor, dp(1))
+      setPadding(dp(14), dp(6), dp(14), dp(6))
+      background = OctagonBadgeDrawable(bgColor, textColor, dp(1).toFloat(), dp(8).toFloat())
       layoutParams = LinearLayout.LayoutParams(
         ViewGroup.LayoutParams.WRAP_CONTENT,
         ViewGroup.LayoutParams.WRAP_CONTENT
@@ -1340,6 +1372,65 @@ class FocusGuardBlockerActivity : Activity() {
         setStroke(strokeWidthPx, strokeColor)
       }
     }
+  }
+
+  private class OctagonBadgeDrawable(
+    fillColor: Int,
+    strokeColor: Int,
+    strokeWidthPx: Float,
+    private val cornerCutPx: Float
+  ) : Drawable() {
+    private val path = Path()
+    private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+      style = Paint.Style.FILL
+      color = fillColor
+    }
+    private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+      style = Paint.Style.STROKE
+      strokeWidth = strokeWidthPx
+      color = strokeColor
+      strokeJoin = Paint.Join.MITER
+    }
+
+    override fun draw(canvas: Canvas) {
+      val half = strokePaint.strokeWidth / 2f
+      val left = bounds.left + half
+      val top = bounds.top + half
+      val right = bounds.right - half
+      val bottom = bounds.bottom - half
+      val w = (right - left).coerceAtLeast(0f)
+      val h = (bottom - top).coerceAtLeast(0f)
+      val cut = cornerCutPx.coerceAtMost(minOf(w, h) / 2.6f)
+
+      path.reset()
+      path.moveTo(left + cut, top)
+      path.lineTo(right - cut, top)
+      path.lineTo(right, top + cut)
+      path.lineTo(right, bottom - cut)
+      path.lineTo(right - cut, bottom)
+      path.lineTo(left + cut, bottom)
+      path.lineTo(left, bottom - cut)
+      path.lineTo(left, top + cut)
+      path.close()
+
+      canvas.drawPath(path, fillPaint)
+      canvas.drawPath(path, strokePaint)
+    }
+
+    override fun setAlpha(alpha: Int) {
+      fillPaint.alpha = alpha
+      strokePaint.alpha = alpha
+      invalidateSelf()
+    }
+
+    override fun setColorFilter(colorFilter: ColorFilter?) {
+      fillPaint.colorFilter = colorFilter
+      strokePaint.colorFilter = colorFilter
+      invalidateSelf()
+    }
+
+    @Deprecated("Deprecated in Drawable")
+    override fun getOpacity(): Int = PixelFormat.TRANSLUCENT
   }
 
   private fun dp(value: Int): Int {

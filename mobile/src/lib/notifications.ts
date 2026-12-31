@@ -1,5 +1,4 @@
 import { Platform } from 'react-native'
-import * as Device from 'expo-device'
 import * as Notifications from 'expo-notifications'
 
 export const REMINDER_CHANNEL_ID = 'northstar-reminders'
@@ -13,7 +12,7 @@ if (Platform.OS !== 'web') {
       shouldShowBanner: true,
       shouldShowList: true,
       shouldPlaySound: true,
-      shouldSetBadge: true,
+      shouldSetBadge: false,
     }),
   })
 }
@@ -48,10 +47,6 @@ export async function hasNotificationPermission(): Promise<boolean> {
 
 export async function requestNotificationPermission(): Promise<boolean> {
   if (Platform.OS === 'web') return false
-
-  if (!Device.isDevice && Platform.OS === 'android') {
-    // Emulators still support local notifications on modern Android images
-  }
 
   await ensureNotificationChannel()
 
@@ -121,6 +116,15 @@ export function scheduleDailyReminders(
 
     return true
   })
+}
+
+export async function clearNotificationBadge(): Promise<void> {
+  if (Platform.OS === 'web') return
+  try {
+    await Notifications.setBadgeCountAsync(0)
+  } catch {
+    // Safe no-op on launchers/platforms without badge support
+  }
 }
 
 export function cancelAllReminders(): Promise<void> {
