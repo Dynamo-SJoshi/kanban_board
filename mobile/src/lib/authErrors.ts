@@ -60,6 +60,15 @@ export function getFriendlyAuthError(
     return 'Too many attempts. Please wait a moment and try again.'
   }
 
+  if (
+    context === 'oauth' &&
+    (rawMessage.includes('provider is not enabled') ||
+      rawMessage.includes('unsupported provider') ||
+      rawMessage.includes('provider disabled'))
+  ) {
+    return "This sign-in option isn't turned on yet. Please use email and password or another option."
+  }
+
   switch (context) {
     case 'signin':
       return 'Incorrect email or password. If you just signed up, please verify your email first.'

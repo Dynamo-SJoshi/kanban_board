@@ -19,9 +19,17 @@ import Lock from 'lucide-react-native/icons/lock'
 import LockKeyhole from 'lucide-react-native/icons/lock-keyhole'
 import Mail from 'lucide-react-native/icons/mail'
 import Svg, { Path } from 'react-native-svg'
+import * as WebBrowser from 'expo-web-browser'
+import type { Provider } from '@supabase/supabase-js'
 import { supabase } from '../lib/supabase'
 import { getFriendlyAuthError } from '../lib/authErrors'
+import {
+  completeAuthSessionFromUrl,
+  OAUTH_REDIRECT_URL,
+} from '../lib/oauthCallback'
 import type { ThemeColors } from '../theme'
+
+WebBrowser.maybeCompleteAuthSession()
 
 type AuthMode = 'signin' | 'signup' | 'forgot'
 
@@ -104,7 +112,11 @@ export function AuthScreen({
       const result =
         authMode === 'signin'
           ? await supabase.auth.signInWithPassword({ email: normalizedEmail, password })
-          : await supabase.auth.signUp({ email: normalizedEmail, password })
+          : await supabase.auth.signUp({
+              email: normalizedEmail,
+              password,
+              options: { emailRedirectTo: OAUTH_REDIRECT_URL },
+            })
 
       if (result.error) {
         setError(getFriendlyAuthError(result.error, authMode === 'signin' ? 'signin' : 'signup'))
@@ -114,7 +126,7 @@ export function AuthScreen({
       setMessage(
         authMode === 'signin'
           ? 'Signed in successfully.'
-          : 'Account created. Check your email if confirmation is enabled.',
+          : 'Account created. If confirmation is enabled, open the link on this phone.',
       )
     } catch (err) {
       setError(getFriendlyAuthError(err, authMode === 'signin' ? 'signin' : 'signup'))
@@ -136,13 +148,16 @@ export function AuthScreen({
 
     setIsSubmitting(true)
     try {
-      const { error: resetError } = await supabase.auth.resetPasswordForEmail(normalizedEmail)
+      const { error: resetError } = await supabase.auth.resetPasswordForEmail(
+        normalizedEmail,
+        { redirectTo: OAUTH_REDIRECT_URL },
+      )
       if (resetError) {
         setError(getFriendlyAuthError(resetError, 'forgot'))
         return
       }
       // Always show a generic message so account existence cannot be enumerated.
-      setMessage('If an account exists for that email, a password reset link has been sent.')
+      setMessage('If an account exists for that email, a reset link has been sent. Open it on this phone.')
     } catch (err) {
       setError(getFriendlyAuthError(err, 'forgot'))
     } finally {
@@ -198,6 +213,7 @@ export function AuthScreen({
     try {
       const { error: magicLinkError } = await supabase.auth.signInWithOtp({
         email: normalizedEmail,
+        options: { emailRedirectTo: OAUTH_REDIRECT_URL },
       })
 
       if (magicLinkError) {
@@ -205,7 +221,7 @@ export function AuthScreen({
         return
       }
 
-      setMessage('If an account exists for that email, a sign-in link has been sent.')
+      setMessage('If an account exists for that email, a sign-in link has been sent. Open it on this phone.')
     } catch (err) {
       setError(getFriendlyAuthError(err, 'magiclink'))
     } finally {
@@ -213,12 +229,48 @@ export function AuthScreen({
     }
   }
 
-  function handleSocialLogin(provider: 'github' | 'google') {
+  async function handleSocialLogin(provider: Provider) {
+    if (isSubmitting) return
     setMessage('')
-    const name = provider === 'github' ? 'GitHub' : 'Google'
-    setError(
-      `${name} sign-in isn't available in the mobile app yet. Please sign in with your email and password.`,
-    )
+    setError('')
+    setIsSubmitting(true)
+
+    try {
+      const { data, error: oauthError } = await supabase.auth.signInWithOAuth({
+        provider,
+        options: {
+          redirectTo: OAUTH_REDIRECT_URL,
+          skipBrowserRedirect: true,
+        },
+      })
+
+      if (oauthError) {
+        setError(getFriendlyAuthError(oauthError, 'oauth'))
+        return
+      }
+
+      if (!data?.url) {
+        setError(getFriendlyAuthError(new Error('Missing authorization URL'), 'oauth'))
+        return
+      }
+
+      const result = await WebBrowser.openAuthSessionAsync(data.url, OAUTH_REDIRECT_URL)
+      if (result.type === 'success' && result.url) {
+        const outcome = await completeAuthSessionFromUrl(result.url)
+        if (outcome.error) {
+          setError(getFriendlyAuthError(outcome.error, 'oauth'))
+          return
+        }
+        if (!outcome.handled) {
+          setError(getFriendlyAuthError(new Error('Incomplete OAuth callback'), 'oauth'))
+        }
+      }
+      // If user dismissed/cancelled the browser sheet, leave screen calm without an error.
+    } catch (err) {
+      setError(getFriendlyAuthError(err, 'oauth'))
+    } finally {
+      setIsSubmitting(false)
+    }
   }
 
   return (
@@ -718,14 +770,14 @@ export function AuthScreen({
 
                 <View style={styles.socialRow}>
                   <Pressable
-                    onPress={() => handleSocialLogin('github')}
+                    onPress={() => void handleSocialLogin('github')}
                     disabled={isSubmitting}
                     style={({ pressed }) => [
                       styles.socialBtn,
                       {
                         backgroundColor: theme.surface,
                         borderColor: theme.surfaceBorder,
-                        opacity: pressed ? 0.82 : 1,
+                        opacity: isSubmitting ? 0.65 : pressed ? 0.82 : 1,
                       },
                     ]}
                   >
@@ -735,14 +787,14 @@ export function AuthScreen({
                     </Text>
                   </Pressable>
                   <Pressable
-                    onPress={() => handleSocialLogin('google')}
+                    onPress={() => void handleSocialLogin('google')}
                     disabled={isSubmitting}
                     style={({ pressed }) => [
                       styles.socialBtn,
                       {
                         backgroundColor: theme.surface,
                         borderColor: theme.surfaceBorder,
-                        opacity: pressed ? 0.82 : 1,
+                        opacity: isSubmitting ? 0.65 : pressed ? 0.82 : 1,
                       },
                     ]}
                   >

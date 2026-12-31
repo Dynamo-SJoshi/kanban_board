@@ -38,6 +38,7 @@ import Search from 'lucide-react-native/icons/search'
 import { SentryGuardIcon } from './src/components/SentryGuardIcon'
 import X from 'lucide-react-native/icons/x'
 import { isSupabaseConfigured, supabase } from './src/lib/supabase'
+import { completeAuthSessionFromUrl } from './src/lib/oauthCallback'
 import { getFriendlyAppError } from './src/lib/errors'
 import {
   DEFAULT_FOCUS_GUARD_CONFIG,
@@ -977,50 +978,17 @@ function NorthstarApp() {
     }
   }, [clearToastTimer, flushPendingDeletes, resetUserScopedState])
 
-  // Deep-link handler for `northstar://` password recovery and magic-link callbacks
+  // Deep-link handler for `northstar://` OAuth, password recovery, and magic-link callbacks
   useEffect(() => {
     if (!isSupabaseConfigured || Platform.OS === 'web') return
     let active = true
 
     const handleAuthUrl = async (url: string | null | undefined) => {
-      if (!active || !url || !url.startsWith('northstar://')) return
+      if (!active || !url) return
       try {
-        const hashIdx = url.indexOf('#')
-        const queryIdx = url.indexOf('?')
-        const rawFragment = hashIdx >= 0 ? url.slice(hashIdx + 1) : ''
-        const rawQuery =
-          queryIdx >= 0
-            ? url.slice(queryIdx + 1, hashIdx >= 0 ? hashIdx : undefined)
-            : ''
-        const parsed = new Map<string, string>()
-        for (const segment of [rawQuery, rawFragment]) {
-          if (!segment) continue
-          for (const pair of segment.split('&')) {
-            const eqIdx = pair.indexOf('=')
-            if (eqIdx <= 0) continue
-            const key = decodeURIComponent(pair.slice(0, eqIdx).replace(/\+/g, ' '))
-            const val = decodeURIComponent(pair.slice(eqIdx + 1).replace(/\+/g, ' '))
-            parsed.set(key, val)
-          }
-        }
-        const code = parsed.get('code') ?? null
-        const accessToken = parsed.get('access_token') ?? null
-        const refreshToken = parsed.get('refresh_token') ?? null
-        const linkType = parsed.get('type') ?? null
-
-        if (code) {
-          const { error } = await supabase.auth.exchangeCodeForSession(code)
-          if (!error && active && linkType === 'recovery') {
-            setIsPasswordRecovery(true)
-          }
-        } else if (accessToken && refreshToken) {
-          const { error } = await supabase.auth.setSession({
-            access_token: accessToken,
-            refresh_token: refreshToken,
-          })
-          if (!error && active && linkType === 'recovery') {
-            setIsPasswordRecovery(true)
-          }
+        const outcome = await completeAuthSessionFromUrl(url)
+        if (!outcome.error && active && outcome.isRecovery) {
+          setIsPasswordRecovery(true)
         }
       } catch {
         // Ignore malformed or expired deep links silently
