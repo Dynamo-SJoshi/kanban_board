@@ -51,55 +51,8 @@
   }
 }
 
-/* Layered theme defaults so utility classes like WIP red alerts and
-   Auth success/error message colors are never overridden. */
-@layer components {
-  .min-h-screen,
-  .h-screen {
-    background: var(--bg-app);
-    color: var(--text-main);
-  }
-
-  header {
-    background-color: var(--bg-header);
-    border-color: var(--border-primary);
-    color: var(--text-main);
-  }
-
-  .dark .bg-white,
-  .dark .bg-white\/85,
-  .dark .bg-white\/80,
-  .dark .bg-white\/75,
-  .dark .bg-white\/70,
-  .dark .bg-slate-50,
-  .dark .bg-slate-50\/90,
-  .dark .bg-slate-50\/70,
-  .dark .bg-slate-50\/50,
-  .dark .bg-slate-100 {
-    background-color: var(--bg-card);
-  }
-
-  .dark section.shrink-0 {
-    background-color: var(--bg-column);
-  }
-
-  .dark .border-slate-200,
-  .dark .border-slate-200\/80,
-  .dark .border-slate-200\/40,
-  .dark .border-slate-300,
-  .dark .border-dashed,
-  .dark .border-white\/70 {
-    border-color: var(--border-primary);
-  }
-
-  .dark input,
-  .dark select,
-  .dark textarea {
-    background-color: rgba(15, 23, 42, 0.6);
-    color: var(--text-title);
-    border-color: var(--border-primary);
-  }
-}
+/* Dark mode is handled directly via Tailwind v4 `dark:` utility classes.
+   No @layer components overrides needed (utilities always outrank components). */
 
 ::selection {
   background: rgba(34, 211, 238, 0.25);

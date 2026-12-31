@@ -126,7 +126,7 @@ export function AuthScreen({
       setMessage(
         authMode === 'signin'
           ? 'Signed in successfully.'
-          : 'Account created. Check your email if confirmation is enabled.',
+          : 'Account created. If confirmation is enabled, open the link on this phone.',
       )
     } catch (err) {
       setError(getFriendlyAuthError(err, authMode === 'signin' ? 'signin' : 'signup'))
@@ -157,7 +157,7 @@ export function AuthScreen({
         return
       }
       // Always show a generic message so account existence cannot be enumerated.
-      setMessage('If an account exists for that email, a password reset link has been sent.')
+      setMessage('If an account exists for that email, a reset link has been sent. Open it on this phone.')
     } catch (err) {
       setError(getFriendlyAuthError(err, 'forgot'))
     } finally {
@@ -221,7 +221,7 @@ export function AuthScreen({
         return
       }
 
-      setMessage('If an account exists for that email, a sign-in link has been sent.')
+      setMessage('If an account exists for that email, a sign-in link has been sent. Open it on this phone.')
     } catch (err) {
       setError(getFriendlyAuthError(err, 'magiclink'))
     } finally {

@@ -23,6 +23,14 @@ function trackCode(code: string): boolean {
   return true
 }
 
+function safeDecodeURIComponent(value: string): string {
+  try {
+    return decodeURIComponent(value.replace(/\+/g, ' '))
+  } catch {
+    return value.replace(/\+/g, ' ')
+  }
+}
+
 function parseCallbackParams(url: string): Map<string, string> {
   const hashIdx = url.indexOf('#')
   const queryIdx = url.indexOf('?')
@@ -38,8 +46,8 @@ function parseCallbackParams(url: string): Map<string, string> {
     for (const pair of segment.split('&')) {
       const eqIdx = pair.indexOf('=')
       if (eqIdx <= 0) continue
-      const key = decodeURIComponent(pair.slice(0, eqIdx).replace(/\+/g, ' '))
-      const val = decodeURIComponent(pair.slice(eqIdx + 1).replace(/\+/g, ' '))
+      const key = safeDecodeURIComponent(pair.slice(0, eqIdx))
+      const val = safeDecodeURIComponent(pair.slice(eqIdx + 1))
       parsed.set(key, val)
     }
   }

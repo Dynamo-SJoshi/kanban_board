@@ -214,12 +214,12 @@ const COLUMN_ACCENTS = [
 ]
 
 const CLASSIFICATION_STYLES: Record<string, string> = {
-  Planning: 'bg-slate-100 text-slate-600',
-  Design: 'bg-cyan-50 text-cyan-700',
-  Build: 'bg-violet-50 text-violet-700',
-  QA: 'bg-amber-50 text-amber-700',
-  Blocked: 'bg-rose-50 text-rose-700',
-  Done: 'bg-emerald-50 text-emerald-700',
+  Planning: 'bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-300',
+  Design: 'bg-cyan-50 text-cyan-700 dark:bg-cyan-950/60 dark:text-cyan-300',
+  Build: 'bg-violet-50 text-violet-700 dark:bg-violet-950/60 dark:text-violet-300',
+  QA: 'bg-amber-50 text-amber-700 dark:bg-amber-950/60 dark:text-amber-300',
+  Blocked: 'bg-rose-50 text-rose-700 dark:bg-rose-950/60 dark:text-rose-300',
+  Done: 'bg-emerald-50 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300',
 }
 
 const initialColumns: Column[] = []
@@ -624,7 +624,7 @@ function AuthScreen({
   }
 
   return (
-    <div className="min-h-screen bg-[radial-gradient(circle_at_top,_rgba(14,165,233,0.14),_transparent_30%),linear-gradient(180deg,_#f8fafc_0%,_#eef2ff_100%)] px-4 py-6 text-slate-900 sm:px-6">
+    <div className="min-h-screen bg-[radial-gradient(circle_at_top,_rgba(14,165,233,0.14),_transparent_30%),linear-gradient(180deg,_#f8fafc_0%,_#eef2ff_100%)] px-4 py-6 text-slate-900 dark:bg-[radial-gradient(circle_at_top,_rgba(14,165,233,0.12),_transparent_45%),linear-gradient(180deg,_#020617_0%,_#0f172a_100%)] dark:text-slate-100 sm:px-6">
       <main className="mx-auto grid min-h-[calc(100vh-3rem)] max-w-6xl items-center gap-8 lg:grid-cols-[minmax(0,1fr)_26rem]">
         <section className="max-w-2xl relative">
           {/* Decorative background blur */}
@@ -961,7 +961,7 @@ type CardProps = {
   onUpdateCard: (columnId: string, cardId: string, updates: CardUpdateInput) => void
 }
 
-function getDueDateAlert(card: Card): { label: string; className: string; isAlert: boolean; isSuccess?: boolean } | null {
+function getDueDateAlert(card: Card): { label: string; className: string; isAlert: boolean; isDueToday?: boolean; isSuccess?: boolean } | null {
   if (!card.due) return null
 
   const isDone = card.progress === 'Done' || card.classification === 'Done'
@@ -971,6 +971,7 @@ function getDueDateAlert(card: Card): { label: string; className: string; isAler
       label: 'Completed',
       className: 'bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-950/30 dark:text-emerald-400 dark:border-emerald-900/50',
       isAlert: false,
+      isDueToday: false,
       isSuccess: true
     }
   }
@@ -990,13 +991,15 @@ function getDueDateAlert(card: Card): { label: string; className: string; isAler
       label: 'Overdue',
       className: 'bg-rose-50 text-rose-700 border-rose-200 dark:bg-rose-950/30 dark:text-rose-400 dark:border-rose-900/50',
       isAlert: true,
+      isDueToday: false,
       isSuccess: false
     }
   } else if (diffDays === 0) {
     return {
       label: 'Due Today',
       className: 'bg-amber-50 text-amber-700 border-amber-200 dark:bg-amber-950/30 dark:text-amber-400 dark:border-amber-900/50',
-      isAlert: true,
+      isAlert: false,
+      isDueToday: true,
       isSuccess: false
     }
   }
@@ -1039,6 +1042,7 @@ const KanbanCard = memo(function KanbanCard({ card, columnId, dragDisabled = fal
   const progressOptions = ['Yet to be started', '1/4', '1/2', '3/4', 'Done']
   const dueAlert = getDueDateAlert(card)
   const isOverdue = dueAlert?.isAlert ?? false
+  const isDueToday = dueAlert?.isDueToday ?? false
   const isSuccess = dueAlert?.isSuccess ?? false
 
   return (
@@ -1051,7 +1055,9 @@ const KanbanCard = memo(function KanbanCard({ card, columnId, dragDisabled = fal
         isDragging ? 'opacity-40 ring-2 ring-cyan-400' : ''
       } ${
         isOverdue
-          ? 'border-red-500 dark:border-red-600 shadow-[0_0_14px_rgba(239,68,68,0.35)] dark:shadow-[0_0_14px_rgba(239,68,68,0.2)] bg-rose-50/10 dark:bg-rose-950/10'
+          ? 'border-red-500 dark:border-red-600 shadow-[0_0_14px_rgba(239,68,68,0.35)] dark:shadow-[0_0_14px_rgba(239,68,68,0.2)] bg-rose-50/10 dark:bg-rose-950/20'
+          : isDueToday
+          ? 'border-amber-400 dark:border-amber-500 shadow-[0_0_14px_rgba(245,158,11,0.25)] dark:shadow-[0_0_14px_rgba(245,158,11,0.18)] bg-amber-50/20 dark:bg-amber-950/20'
           : isSuccess
           ? 'border-emerald-400 dark:border-emerald-500 shadow-[0_0_14px_rgba(16,185,129,0.25)] dark:shadow-[0_0_14px_rgba(16,185,129,0.15)] bg-emerald-50/30 dark:bg-emerald-950/20'
           : 'border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900'
@@ -1060,7 +1066,7 @@ const KanbanCard = memo(function KanbanCard({ card, columnId, dragDisabled = fal
       <div className="mb-3 flex items-start justify-between gap-3">
         <div className="flex flex-wrap items-center gap-1.5 min-w-0">
           <span
-            className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-[11px] font-semibold uppercase tracking-[0.2em] ${CLASSIFICATION_STYLES[card.classification] ?? 'bg-slate-100 text-slate-600'}`}
+            className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-[11px] font-semibold uppercase tracking-[0.2em] ${CLASSIFICATION_STYLES[card.classification] ?? 'bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-300'}`}
           >
             <GripVertical className="h-3.5 w-3.5" />
             {card.classification}
@@ -1082,7 +1088,7 @@ const KanbanCard = memo(function KanbanCard({ card, columnId, dragDisabled = fal
             event.stopPropagation()
             onDeleteCard(columnId, card.id)
           }}
-          className="rounded-full p-1.5 transition md:opacity-0 md:group-hover:opacity-100 opacity-100 text-slate-400 hover:bg-slate-100 hover:text-rose-500"
+          className="rounded-full p-1.5 transition md:opacity-0 md:group-hover:opacity-100 opacity-100 text-slate-400 hover:bg-slate-100 hover:text-rose-500 dark:hover:bg-slate-800 dark:hover:text-rose-400"
         >
           <X className="h-4 w-4" />
         </button>
@@ -1100,7 +1106,7 @@ const KanbanCard = memo(function KanbanCard({ card, columnId, dragDisabled = fal
               commitTitle()
             }
           }}
-          className="w-full rounded-lg border border-slate-200 bg-slate-50 px-2 py-1 text-sm font-semibold text-slate-900 outline-none focus:border-cyan-400"
+          className="w-full rounded-lg border border-slate-200 bg-slate-50 px-2 py-1 text-sm font-semibold text-slate-900 outline-none focus:border-cyan-400 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
         />
       ) : (
         <h3 
@@ -1109,46 +1115,46 @@ const KanbanCard = memo(function KanbanCard({ card, columnId, dragDisabled = fal
             setEditingTitle(card.title)
             setIsEditingTitle(true)
           }}
-          className="text-[15px] font-semibold leading-6 text-slate-900 cursor-text hover:bg-slate-50 rounded px-1 -mx-1"
+          className="text-[15px] font-semibold leading-6 text-slate-900 cursor-text hover:bg-slate-50 rounded px-1 -mx-1 dark:text-slate-100 dark:hover:bg-slate-800/70"
         >
           {card.title}
         </h3>
       )}
 
       {card.description ? (
-        <p className="mt-2 text-sm leading-6 text-slate-500">{card.description}</p>
+        <p className="mt-2 text-sm leading-6 text-slate-500 dark:text-slate-400">{card.description}</p>
       ) : null}
 
       <div className="mt-4 flex flex-wrap items-center gap-3 text-xs font-medium text-slate-400">
         <label 
           onPointerDown={(e) => e.stopPropagation()} 
-          className="inline-flex items-center gap-1.5 cursor-pointer rounded-lg bg-slate-50 px-3 py-2 hover:bg-slate-100 transition border border-slate-200/40"
+          className="inline-flex items-center gap-1.5 cursor-pointer rounded-lg bg-slate-50 px-3 py-2 hover:bg-slate-100 transition border border-slate-200/40 dark:bg-slate-800/80 dark:border-slate-700/60 dark:hover:bg-slate-800"
         >
-          <CalendarDays className="h-3.5 w-3.5 text-slate-500" />
+          <CalendarDays className="h-3.5 w-3.5 text-slate-500 dark:text-slate-400" />
           <input
             type="date"
             value={card.due ?? ''}
             onChange={(e) => {
               onUpdateCard(columnId, card.id, { due: e.target.value || null })
             }}
-            className="bg-transparent border-none p-0 outline-none text-xs font-medium text-slate-600 focus:ring-0 w-24 cursor-pointer"
+            className="bg-transparent border-none p-0 outline-none text-xs font-medium text-slate-600 focus:ring-0 w-24 cursor-pointer dark:text-slate-200 dark:[color-scheme:dark]"
           />
         </label>
         
         <label 
           onPointerDown={(e) => e.stopPropagation()} 
-          className="inline-flex items-center gap-1.5 cursor-pointer rounded-lg bg-slate-50 px-3 py-2 hover:bg-slate-100 transition border border-slate-200/40"
+          className="inline-flex items-center gap-1.5 cursor-pointer rounded-lg bg-slate-50 px-3 py-2 hover:bg-slate-100 transition border border-slate-200/40 dark:bg-slate-800/80 dark:border-slate-700/60 dark:hover:bg-slate-800"
         >
-          <CheckCircle2 className="h-3.5 w-3.5 text-cyan-600" />
+          <CheckCircle2 className="h-3.5 w-3.5 text-cyan-600 dark:text-cyan-400" />
           <select
             value={card.progress ?? 'Yet to be started'}
             onChange={(e) => {
               onUpdateCard(columnId, card.id, { progress: e.target.value })
             }}
-            className="bg-transparent border-none p-0 outline-none text-xs font-medium text-slate-600 focus:ring-0 cursor-pointer"
+            className="bg-transparent border-none p-0 outline-none text-xs font-medium text-slate-600 focus:ring-0 cursor-pointer dark:text-slate-200 dark:bg-transparent"
           >
             {progressOptions.map((opt) => (
-              <option key={opt} value={opt}>
+              <option key={opt} value={opt} className="bg-white text-slate-900 dark:bg-slate-800 dark:text-slate-100">
                 {opt}
               </option>
             ))}
@@ -1236,10 +1242,10 @@ const KanbanColumn = memo(function KanbanColumn({
         isOver ? 'ring-2 ring-cyan-400/70' : ''
       }`}
     >
-      <div className={`mb-4 rounded-[22px] bg-white px-4 py-3 border-2 shadow-sm transition-all duration-300 ${
+      <div className={`mb-4 rounded-[22px] bg-white px-4 py-3 border-2 shadow-sm transition-all duration-300 dark:bg-slate-900/90 ${
         isWipExceeded
           ? 'border-red-500 dark:border-red-600 shadow-[0_0_10px_rgba(239,68,68,0.45)]'
-          : 'border-slate-200 dark:border-slate-700/60'
+          : 'border-slate-200 dark:border-slate-700/70'
       }`}>
         <div className="flex items-start justify-between gap-3">
           <div className="min-w-0 flex-1">
@@ -1264,7 +1270,7 @@ const KanbanColumn = memo(function KanbanColumn({
                       }
                     }
                   }}
-                  className="min-w-0 flex-1 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-sm font-semibold text-slate-900 outline-none focus:border-cyan-400 focus:ring-2 focus:ring-cyan-100"
+                  className="min-w-0 flex-1 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-sm font-semibold text-slate-900 outline-none focus:border-cyan-400 focus:ring-2 focus:ring-cyan-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 dark:focus:ring-cyan-900/50"
                 />
               ) : (
                 <button
@@ -1304,7 +1310,7 @@ const KanbanColumn = memo(function KanbanColumn({
                         setWipInput(column.wipLimit !== undefined ? String(column.wipLimit) : '')
                       }
                     }}
-                    className="w-12 rounded border border-slate-200 bg-slate-50 px-1 py-0.5 text-center text-xs outline-none focus:border-cyan-400 dark:border-slate-700 dark:bg-slate-900"
+                    className="w-12 rounded border border-slate-200 bg-slate-50 px-1 py-0.5 text-center text-xs outline-none focus:border-cyan-400 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
                     autoFocus
                   />
                 ) : (
@@ -1329,7 +1335,7 @@ const KanbanColumn = memo(function KanbanColumn({
             type="button"
             aria-label={`Delete ${column.title}`}
             onClick={() => onDeleteColumn(column.id)}
-            className="rounded-full p-1.5 text-slate-400 transition hover:bg-slate-100 hover:text-rose-500"
+            className="rounded-full p-1.5 text-slate-400 transition hover:bg-slate-100 hover:text-rose-500 dark:hover:bg-slate-800 dark:hover:text-rose-400"
           >
             <X className="h-4 w-4" />
           </button>
@@ -1355,7 +1361,7 @@ const KanbanColumn = memo(function KanbanColumn({
       </SortableContext>
 
       {column.cards.length === 0 || isAddingCard ? (
-        <div className="mt-3 rounded-[22px] border border-dashed border-slate-300 bg-white p-3 shadow-sm transition-all">
+        <div className="mt-3 rounded-[22px] border border-dashed border-slate-300 bg-white p-3 shadow-sm transition-all dark:border-slate-700 dark:bg-slate-900/70">
           <input
             autoFocus={isAddingCard}
             value={newCardTitle}
@@ -1366,7 +1372,7 @@ const KanbanColumn = memo(function KanbanColumn({
                 setIsAddingCard(false)
               }
             }}
-            className="w-full rounded-2xl border border-slate-200 bg-slate-50 px-3 py-2.5 text-sm text-slate-900 outline-none placeholder:text-slate-400 focus:border-cyan-400 focus:ring-2 focus:ring-cyan-100"
+            className="w-full rounded-2xl border border-slate-200 bg-slate-50 px-3 py-2.5 text-sm text-slate-900 outline-none placeholder:text-slate-400 focus:border-cyan-400 focus:ring-2 focus:ring-cyan-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 dark:placeholder:text-slate-500 dark:focus:ring-cyan-900/50"
             placeholder="Add a new card title..."
           />
 
@@ -1381,7 +1387,7 @@ const KanbanColumn = memo(function KanbanColumn({
                 setIsAddingCard(false)
               }
             }}
-            className="mt-2 w-full rounded-2xl border border-slate-200 bg-white px-3 py-2.5 text-sm text-slate-700 outline-none placeholder:text-slate-400 focus:border-cyan-400 focus:ring-2 focus:ring-cyan-100"
+            className="mt-2 w-full rounded-2xl border border-slate-200 bg-white px-3 py-2.5 text-sm text-slate-700 outline-none placeholder:text-slate-400 focus:border-cyan-400 focus:ring-2 focus:ring-cyan-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 dark:placeholder:text-slate-500 dark:focus:ring-cyan-900/50"
             placeholder="Classification, e.g. Planning"
           />
 
@@ -1392,7 +1398,7 @@ const KanbanColumn = memo(function KanbanColumn({
                 onAddCard(column.id)
                 setIsAddingCard(false)
               }}
-              className="inline-flex flex-1 items-center justify-center gap-2 rounded-2xl bg-slate-950 px-3 py-2.5 text-sm font-semibold text-white transition hover:bg-slate-800"
+              className="inline-flex flex-1 items-center justify-center gap-2 rounded-2xl bg-slate-950 px-3 py-2.5 text-sm font-semibold text-white transition hover:bg-slate-800 dark:bg-cyan-600 dark:hover:bg-cyan-500"
             >
               <Plus className="h-4 w-4" />
               Save card
@@ -1401,7 +1407,7 @@ const KanbanColumn = memo(function KanbanColumn({
               <button
                 type="button"
                 onClick={() => setIsAddingCard(false)}
-                className="inline-flex items-center justify-center rounded-2xl bg-slate-100 p-2.5 text-slate-500 transition hover:bg-rose-100 hover:text-rose-600"
+                className="inline-flex items-center justify-center rounded-2xl bg-slate-100 p-2.5 text-slate-500 transition hover:bg-rose-100 hover:text-rose-600 dark:bg-slate-800 dark:text-slate-400 dark:hover:bg-rose-950/60 dark:hover:text-rose-400"
                 aria-label="Cancel"
               >
                 <X className="h-4 w-4" />
@@ -1413,7 +1419,7 @@ const KanbanColumn = memo(function KanbanColumn({
         <button
           type="button"
           onClick={() => setIsAddingCard(true)}
-          className="mt-3 flex w-full items-center justify-center gap-2 rounded-[22px] border border-dashed border-slate-300 bg-slate-50/50 py-3 text-sm font-semibold text-slate-500 transition hover:bg-slate-100 hover:text-slate-800"
+          className="mt-3 flex w-full items-center justify-center gap-2 rounded-[22px] border border-dashed border-slate-300 bg-slate-50/50 py-3 text-sm font-semibold text-slate-500 transition hover:bg-slate-100 hover:text-slate-800 dark:border-slate-700 dark:bg-slate-800/50 dark:text-slate-300 dark:hover:bg-slate-800 dark:hover:text-white"
         >
           <Plus className="h-4 w-4" />
           Add card
@@ -3028,10 +3034,10 @@ function App() {
 
   if (!isSupabaseConfigured) {
     return (
-      <div className="flex min-h-screen items-center justify-center bg-[radial-gradient(circle_at_top,_rgba(14,165,233,0.14),_transparent_30%),linear-gradient(180deg,_#f8fafc_0%,_#eef2ff_100%)] p-6 text-slate-900">
-        <div className="max-w-md rounded-2xl border border-rose-200 bg-white/90 p-6 shadow-xl">
-          <h1 className="text-lg font-bold text-rose-700">Setup Incomplete</h1>
-          <p className="mt-2 text-sm text-slate-600">
+      <div className="flex min-h-screen items-center justify-center bg-[radial-gradient(circle_at_top,_rgba(14,165,233,0.14),_transparent_30%),linear-gradient(180deg,_#f8fafc_0%,_#eef2ff_100%)] p-6 text-slate-900 dark:bg-[radial-gradient(circle_at_top,_rgba(14,165,233,0.12),_transparent_45%),linear-gradient(180deg,_#020617_0%,_#0f172a_100%)] dark:text-slate-100">
+        <div className="max-w-md rounded-2xl border border-rose-200 bg-white/90 p-6 shadow-xl dark:border-rose-900/60 dark:bg-slate-900/90">
+          <h1 className="text-lg font-bold text-rose-700 dark:text-rose-400">Setup Incomplete</h1>
+          <p className="mt-2 text-sm text-slate-600 dark:text-slate-400">
             This app isn&apos;t fully set up yet. Please try again later or contact support.
           </p>
         </div>
@@ -3041,9 +3047,9 @@ function App() {
 
   if (isAuthLoading || isBoardLoading) {
     return (
-      <div className="flex min-h-screen items-center justify-center bg-[radial-gradient(circle_at_top,_rgba(14,165,233,0.14),_transparent_30%),linear-gradient(180deg,_#f8fafc_0%,_#eef2ff_100%)] text-slate-900">
-        <div className="inline-flex items-center gap-3 rounded-2xl border border-white/70 bg-white/85 px-5 py-4 text-sm font-semibold text-slate-700 shadow-[0_18px_48px_rgba(15,23,42,0.12)]">
-          <Loader2 className="h-4 w-4 animate-spin text-cyan-700" />
+      <div className="flex min-h-screen items-center justify-center bg-[radial-gradient(circle_at_top,_rgba(14,165,233,0.14),_transparent_30%),linear-gradient(180deg,_#f8fafc_0%,_#eef2ff_100%)] text-slate-900 dark:bg-[radial-gradient(circle_at_top,_rgba(14,165,233,0.12),_transparent_45%),linear-gradient(180deg,_#020617_0%,_#0f172a_100%)] dark:text-slate-100">
+        <div className="inline-flex items-center gap-3 rounded-2xl border border-white/70 bg-white/85 px-5 py-4 text-sm font-semibold text-slate-700 shadow-[0_18px_48px_rgba(15,23,42,0.12)] dark:border-slate-700/60 dark:bg-slate-900/90 dark:text-slate-200">
+          <Loader2 className="h-4 w-4 animate-spin text-cyan-700 dark:text-cyan-400" />
           Loading workspace
         </div>
       </div>
@@ -3060,7 +3066,7 @@ function App() {
   }
 
   return (
-    <div className="h-screen overflow-hidden bg-[radial-gradient(circle_at_top,_rgba(14,165,233,0.14),_transparent_30%),linear-gradient(180deg,_#f8fafc_0%,_#eef2ff_100%)] text-slate-900">
+    <div className="h-screen overflow-hidden bg-[radial-gradient(circle_at_top,_rgba(14,165,233,0.14),_transparent_30%),linear-gradient(180deg,_#f8fafc_0%,_#eef2ff_100%)] text-slate-900 dark:bg-[radial-gradient(circle_at_top,_rgba(14,165,233,0.12),_transparent_45%),linear-gradient(180deg,_#020617_0%,_#0f172a_100%)] dark:text-slate-100">
       <div className="mx-auto flex h-full max-w-[1680px] flex-col px-4 py-4 sm:px-6 lg:px-8">
         <header className="relative z-40 rounded-[28px] border border-white/70 bg-white/80 px-5 py-4 shadow-[0_16px_48px_rgba(15,23,42,0.10)] backdrop-blur-xl dark:border-slate-700/60 dark:bg-slate-800/80">
           <div className="flex flex-col gap-4 lg:flex-row lg:items-center lg:justify-between">
@@ -3343,14 +3349,14 @@ function App() {
                     />
                   ))}
 
-                  <section className="w-[20rem] shrink-0 rounded-[28px] border border-dashed border-cyan-200 bg-white/80 p-4 shadow-[0_16px_36px_rgba(15,23,42,0.06)] backdrop-blur-md">
-                    <p className="text-xs font-semibold uppercase tracking-[0.24em] text-cyan-700">
+                  <section className="w-[20rem] shrink-0 rounded-[28px] border border-dashed border-cyan-200 bg-white/80 p-4 shadow-[0_16px_36px_rgba(15,23,42,0.06)] backdrop-blur-md dark:border-cyan-900/60 dark:bg-slate-900/70">
+                    <p className="text-xs font-semibold uppercase tracking-[0.24em] text-cyan-700 dark:text-cyan-400">
                       New lane
                     </p>
-                    <h2 className="mt-2 text-lg font-semibold tracking-tight text-slate-950">
+                    <h2 className="mt-2 text-lg font-semibold tracking-tight text-slate-950 dark:text-white">
                       Create another stage
                     </h2>
-                    <p className="mt-2 text-sm leading-6 text-slate-500">
+                    <p className="mt-2 text-sm leading-6 text-slate-500 dark:text-slate-400">
                       Add a lane for review, waiting, blocked work, or any custom workflow step.
                     </p>
 
@@ -3362,14 +3368,14 @@ function App() {
                         addColumn()
                       }
                     }}
-                      className="mt-5 w-full rounded-2xl border border-slate-200 bg-slate-50 px-4 py-3 text-sm text-slate-900 outline-none placeholder:text-slate-400 focus:border-cyan-400 focus:ring-2 focus:ring-cyan-100"
+                      className="mt-5 w-full rounded-2xl border border-slate-200 bg-slate-50 px-4 py-3 text-sm text-slate-900 outline-none placeholder:text-slate-400 focus:border-cyan-400 focus:ring-2 focus:ring-cyan-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 dark:placeholder:text-slate-500 dark:focus:ring-cyan-900/50"
                       placeholder="Lane title"
                     />
 
                     <button
                       type="button"
                       onClick={() => addColumn()}
-                      className="mt-3 inline-flex w-full items-center justify-center gap-2 rounded-2xl bg-slate-950 px-4 py-3 text-sm font-semibold text-white transition hover:bg-slate-800"
+                      className="mt-3 inline-flex w-full items-center justify-center gap-2 rounded-2xl bg-slate-950 px-4 py-3 text-sm font-semibold text-white transition hover:bg-slate-800 dark:bg-cyan-600 dark:hover:bg-cyan-500"
                     >
                       <Plus className="h-4 w-4" />
                       Create lane
@@ -3378,11 +3384,11 @@ function App() {
                 </div>
               </div>
             ) : (
-              <div className="rounded-[28px] border border-dashed border-slate-300 bg-white/70 p-10 text-center shadow-[0_16px_36px_rgba(15,23,42,0.06)]">
-                <h2 className="text-lg font-semibold tracking-tight text-slate-950">
+              <div className="rounded-[28px] border border-dashed border-slate-300 bg-white/70 p-10 text-center shadow-[0_16px_36px_rgba(15,23,42,0.06)] dark:border-slate-700 dark:bg-slate-900/70">
+                <h2 className="text-lg font-semibold tracking-tight text-slate-950 dark:text-white">
                   {searchQuery ? `No matches for "${searchQuery}"` : 'No lanes yet'}
                 </h2>
-                <p className="mt-2 text-sm leading-6 text-slate-500">
+                <p className="mt-2 text-sm leading-6 text-slate-500 dark:text-slate-400">
                   {searchQuery
                     ? 'Try a different lane title, card title, classification, or due text.'
                     : 'Create your first lane using the button in the header or the lane panel.'}
@@ -3392,19 +3398,19 @@ function App() {
 
             <DragOverlay>
               {activeCard ? (
-                <div className="w-[20rem] rounded-2xl border border-cyan-200 bg-white p-4 shadow-[0_20px_50px_rgba(15,23,42,0.18)]">
+                <div className="w-[20rem] rounded-2xl border border-cyan-200 bg-white p-4 shadow-[0_20px_50px_rgba(15,23,42,0.18)] dark:border-cyan-700/60 dark:bg-slate-800">
                   <div className="mb-3 flex items-center justify-between gap-3">
                     <span
-                      className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-[11px] font-semibold uppercase tracking-[0.2em] ${CLASSIFICATION_STYLES[activeCard.classification] ?? 'bg-slate-100 text-slate-600'}`}
+                      className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-[11px] font-semibold uppercase tracking-[0.2em] ${CLASSIFICATION_STYLES[activeCard.classification] ?? 'bg-slate-100 text-slate-600 dark:bg-slate-700 dark:text-slate-300'}`}
                     >
                       <GripVertical className="h-3.5 w-3.5" />
                       {activeCard.classification}
                     </span>
                     <span className="text-xs font-medium text-slate-400">Dragging</span>
                   </div>
-                  <h3 className="text-[15px] font-semibold leading-6 text-slate-900">{activeCard.title}</h3>
+                  <h3 className="text-[15px] font-semibold leading-6 text-slate-900 dark:text-slate-100">{activeCard.title}</h3>
                   {activeCard.description ? (
-                    <p className="mt-2 text-sm leading-6 text-slate-500">{activeCard.description}</p>
+                    <p className="mt-2 text-sm leading-6 text-slate-500 dark:text-slate-400">{activeCard.description}</p>
                   ) : null}
                 </div>
               ) : null}
