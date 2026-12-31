@@ -15,7 +15,7 @@
   <p>
     <a href="https://northstarkanbanboard.netlify.app/">Open web app</a> ·
     <a href="#android-app">Android app</a> ·
-    <a href="#northstar-sentry">Northstar Sentry</a> ·
+    <a href="#-sentry"> Sentry</a> ·
     <a href="#local-setup">Local setup</a>
   </p>
 </div>
@@ -64,8 +64,9 @@ The site ships as an installable PWA via `vite-plugin-pwa` with a custom `public
 
 ## Android app
 
-The Android client lives in `mobile/` and uses Expo SDK 58, React Native 0.88.2, React 19.3, TypeScript, and a local Kotlin native module at `mobile/modules/focus-guard`.
-The .apk file can be found at **[NorthStar.apk](https://github.com/Dynamo-SJoshi/Northstar/blob/main/NorthStar.apk)**.
+The Android client lives in `mobile/` and uses Expo SDK 58, React Native 0.88.2, React 19.3, TypeScript, and a local Kotlin native module at `mobile/modules/focus-guard`. The `.apk` file can be found at **[NorthStar.apk](https://github.com/Dynamo-SJoshi/Northstar/blob/main/NorthStar.apk)**.
+
+
 ### Offline sync
 
 Board snapshots and a per-user mutation outbox live in `AsyncStorage` (`src/lib/offlineStore.ts`). `src/lib/syncEngine.ts` flushes queued operations under a mutex with client UUID idempotency, atomic per-op removal, temp-ID rewriting (including Focus Guard due times and overrides), and compaction when a lane with moved cards is deleted offline. `src/lib/backgroundSync.ts` registers a `WorkManager` task through `expo-background-task` and `expo-task-manager` to sync when the app is closed.
