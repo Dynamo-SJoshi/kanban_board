@@ -425,6 +425,7 @@ function NorthstarApp() {
   const countedEarlyIdsRef = useRef<Set<string>>(new Set())
   const isAddingColumnRef = useRef(false)
   const prevUserIdRef = useRef<string | null>(null)
+  const focusConfigSeqRef = useRef(0)
   const boardLoadInFlightRef = useRef<Map<string, Promise<BoardRow>>>(new Map())
 
   const effectiveDark = user ? isDarkMode : systemScheme === 'dark'
@@ -593,11 +594,13 @@ function NorthstarApp() {
 
   const handleUpdateFocusConfig = useCallback(
     (updater: FocusGuardConfig | ((prev: FocusGuardConfig) => FocusGuardConfig)) => {
+      const seq = ++focusConfigSeqRef.current
       const next =
         typeof updater === 'function' ? updater(focusConfigRef.current) : updater
       focusConfigRef.current = next
       setFocusConfig(next)
       void saveFocusGuardConfig(next).then((saved) => {
+        if (focusConfigSeqRef.current !== seq) return
         focusConfigRef.current = saved
         setFocusConfig(saved)
       })

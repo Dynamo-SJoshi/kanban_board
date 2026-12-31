@@ -41,6 +41,13 @@ if (Platform.OS !== 'web' && !TaskManager.isTaskDefined(BACKGROUND_SYNC_TASK_NAM
       const cachedBoard = await loadCachedBoard(userId)
       const drained = await drainNativeNotificationActions(userId, cachedBoard?.columns ?? [])
 
+      // Snapshot the outbox (including freshly drained actions) BEFORE flushing
+      // so a successful flush never reverts cachedBoard back to pre-action state.
+      const preFlushOutbox = cachedBoard ? await loadOutbox(userId) : []
+      const postDrainColumns = cachedBoard
+        ? applyOutboxToColumns(cachedBoard.columns, preFlushOutbox)
+        : []
+
       // 2. Flush queued offline mutations to Supabase.
       const result = await flushOutbox(userId)
 
@@ -62,7 +69,7 @@ if (Platform.OS !== 'web' && !TaskManager.isTaskDefined(BACKGROUND_SYNC_TASK_NAM
           loadTempIdMap(userId),
         ])
         const combinedMap = { ...remainingTempMap, ...result.idMap }
-        const mappedCols = applyTempIdMapToColumns(cachedBoard.columns, combinedMap)
+        const mappedCols = applyTempIdMapToColumns(postDrainColumns, combinedMap)
         const nextColumns = applyOutboxToColumns(mappedCols, liveOutbox)
 
         await saveCachedBoard(userId, {

@@ -35,11 +35,10 @@ import android.view.ViewGroup
 import android.view.WindowManager
 import android.widget.Button
 import android.widget.EditText
-import android.widget.FrameLayout
-import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import androidx.core.graphics.PathParser
 import android.window.OnBackInvokedCallback
 import android.window.OnBackInvokedDispatcher
 import java.security.SecureRandom
@@ -576,26 +575,8 @@ class FocusGuardBlockerActivity : Activity() {
       )
     }
     val ringColor = if (extraWait) COLOR_AMBER else COLOR_CYAN
-    val ringFrame = FrameLayout(this).apply {
-      layoutParams = LinearLayout.LayoutParams(dp(180), dp(180))
-    }
     val ring = CountdownRingView(this, ringColor).apply {
-      layoutParams = FrameLayout.LayoutParams(
-        ViewGroup.LayoutParams.MATCH_PARENT,
-        ViewGroup.LayoutParams.MATCH_PARENT
-      )
-    }
-    ringFrame.addView(ring)
-
-    val dangerIconResId = resources.getIdentifier("sentry_danger_icon", "drawable", packageName)
-    if (dangerIconResId != 0) {
-      val dangerIconView = ImageView(this).apply {
-        setImageResource(dangerIconResId)
-        setColorFilter(ringColor)
-        scaleType = ImageView.ScaleType.FIT_CENTER
-        layoutParams = FrameLayout.LayoutParams(dp(68), dp(68), Gravity.CENTER)
-      }
-      ringFrame.addView(dangerIconView)
+      layoutParams = LinearLayout.LayoutParams(dp(180), dp(180))
     }
 
     val timerLabel = TextView(this).apply {
@@ -609,7 +590,7 @@ class FocusGuardBlockerActivity : Activity() {
     countdownText = timerLabel
     updateCountdownUi()
 
-    ringWrapper.addView(ringFrame)
+    ringWrapper.addView(ring)
     ringWrapper.addView(timerLabel)
     rootContainer.addView(ringWrapper)
 
@@ -1455,6 +1436,17 @@ class FocusGuardBlockerActivity : Activity() {
       strokeCap = Paint.Cap.ROUND
       color = accentColor
     }
+    private val iconPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+      style = Paint.Style.FILL
+      color = accentColor
+    }
+    private val dangerPath: Path? = try {
+      PathParser.createPathFromPathData(DANGER_ICON_PATH_DATA)?.apply {
+        fillType = Path.FillType.EVEN_ODD
+      }
+    } catch (_: Throwable) {
+      null
+    }
 
     fun setProgress(value: Float) {
       progress = value.coerceIn(0f, 1f)
@@ -1467,6 +1459,17 @@ class FocusGuardBlockerActivity : Activity() {
       rect.set(pad, pad, width.toFloat() - pad, height.toFloat() - pad)
       canvas.drawArc(rect, 0f, 360f, false, trackPaint)
       canvas.drawArc(rect, -90f, 360f * progress, false, arcPaint)
+
+      val path = dangerPath ?: return
+      val iconSize = minOf(width, height) * 0.42f
+      val scale = iconSize / 24f
+      if (scale > 0f) {
+        canvas.save()
+        canvas.translate((width - iconSize) / 2f, (height - iconSize) / 2f)
+        canvas.scale(scale, scale)
+        canvas.drawPath(path, iconPaint)
+        canvas.restore()
+      }
     }
 
     private fun dpLocal(value: Int): Float {
@@ -1485,6 +1488,8 @@ class FocusGuardBlockerActivity : Activity() {
     private const val TICK_INTERVAL_MS = 200L
     private const val EXTRA_WAIT_SECONDS = 60
     private const val PHRASE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+    private const val DANGER_ICON_PATH_DATA =
+      "M7.84308 3.80211C9.8718 2.6007 10.8862 2 12 2C13.1138 2 14.1282 2.6007 16.1569 3.80211L16.8431 4.20846C18.8718 5.40987 19.8862 6.01057 20.4431 7C21 7.98943 21 9.19084 21 11.5937V12.4063C21 14.8092 21 16.0106 20.4431 17C19.8862 17.9894 18.8718 18.5901 16.8431 19.7915L16.1569 20.1979C14.1282 21.3993 13.1138 22 12 22C10.8862 22 9.8718 21.3993 7.84308 20.1979L7.15692 19.7915C5.1282 18.5901 4.11384 17.9894 3.55692 17C3 16.0106 3 14.8092 3 12.4063V11.5937C3 9.19084 3 7.98943 3.55692 7C4.11384 6.01057 5.1282 5.40987 7.15692 4.20846L7.84308 3.80211ZM13 16C13 16.5523 12.5523 17 12 17C11.4477 17 11 16.5523 11 16C11 15.4477 11.4477 15 12 15C12.5523 15 13 15.4477 13 16ZM12 6.25C12.4142 6.25 12.75 6.58579 12.75 7V13C12.75 13.4142 12.4142 13.75 12 13.75C11.5858 13.75 11.25 13.4142 11.25 13V7C11.25 6.58579 11.5858 6.25 12 6.25Z"
 
     private val URGENT_REASONS = listOf(
       "OTP / Verification",

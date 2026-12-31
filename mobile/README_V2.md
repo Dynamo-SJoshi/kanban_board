@@ -48,9 +48,6 @@ npx.cmd eas-cli env:create --name EXPO_PUBLIC_SUPABASE_ANON_KEY --value <your-su
 ## Maintenance & Local Commands (run inside `mobile/`)
 
 ```powershell
-# Sync package-lock.json after removing the unused expo-device dependency
-npm.cmd uninstall expo-device
-
 # Start Metro dev server
 npx.cmd expo start
 

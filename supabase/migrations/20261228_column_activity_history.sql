@@ -70,8 +70,9 @@ BEGIN
     RETURN NEW;
 
   ELSIF TG_OP = 'DELETE' THEN
-    -- Skip logging when an entire board is cascading out of existence
-    PERFORM 1 FROM public.boards WHERE id = OLD.board_id FOR KEY SHARE;
+    -- Skip logging when an entire board is cascading out of existence.
+    -- Avoid FOR KEY SHARE here so child->parent locks never invert cascade order.
+    PERFORM 1 FROM public.boards WHERE id = OLD.board_id;
     v_board_exists := FOUND;
 
     IF v_board_exists THEN

@@ -322,18 +322,15 @@ function compactAndAppend(existing: OutboxOp[], payload: OutboxPayload): OutboxO
   // AND emits explicit delete_card ops for real server cards moved into this column
   // offline (otherwise deleting the column remotely won't cascade-delete them).
   if (payload.type === 'delete_column') {
+    // Track the latest queued column target per card (add_card overlaid with
+    // subsequent move_positions) so offline-created cards moved across lanes
+    // are neither resurrected nor accidentally wiped.
+    const latestColumnByCard = new Map<string, string>()
     const localCardIds = new Set<string>()
     for (const op of existing) {
-      if (op.type === 'add_card' && op.columnId === payload.columnId) {
-        localCardIds.add(op.tempId)
-      }
-    }
-
-    // Track the latest queued column target per card to identify real cards
-    // currently sitting in the deleted column via unsynced move_positions.
-    const latestColumnByCard = new Map<string, string>()
-    for (const op of existing) {
-      if (op.type === 'move_positions') {
+      if (op.type === 'add_card') {
+        latestColumnByCard.set(op.tempId, op.columnId)
+      } else if (op.type === 'move_positions') {
         for (const c of op.changes) {
           latestColumnByCard.set(c.cardId, c.columnId)
         }
@@ -342,8 +339,12 @@ function compactAndAppend(existing: OutboxOp[], payload: OutboxPayload): OutboxO
 
     const realCardsMovedIntoColumn = new Set<string>()
     for (const [cardId, targetColId] of latestColumnByCard.entries()) {
-      if (targetColId === payload.columnId && !isTempId(cardId)) {
-        realCardsMovedIntoColumn.add(cardId)
+      if (targetColId === payload.columnId) {
+        if (isTempId(cardId)) {
+          localCardIds.add(cardId)
+        } else {
+          realCardsMovedIntoColumn.add(cardId)
+        }
       }
     }
 
@@ -358,11 +359,12 @@ function compactAndAppend(existing: OutboxOp[], payload: OutboxPayload): OutboxO
       .filter((op) => {
         if (op.type === 'add_column' && op.tempId === payload.columnId) return false
         if (
-          (op.type === 'rename_column' ||
-            op.type === 'update_wip' ||
-            op.type === 'add_card') &&
+          (op.type === 'rename_column' || op.type === 'update_wip') &&
           op.columnId === payload.columnId
         ) {
+          return false
+        }
+        if (op.type === 'add_card' && localCardIds.has(op.tempId)) {
           return false
         }
         if (
@@ -384,19 +386,28 @@ function compactAndAppend(existing: OutboxOp[], payload: OutboxPayload): OutboxO
         }
         return true
       })
-      .map((op) =>
-        op.type === 'move_positions'
-          ? {
-              ...op,
-              changes: op.changes.filter(
-                (c) =>
-                  c.columnId !== payload.columnId &&
-                  !localCardIds.has(c.cardId) &&
-                  !realCardsMovedIntoColumn.has(c.cardId),
-              ),
-            }
-          : op,
-      )
+      .map((op) => {
+        if (op.type === 'add_card' && op.columnId === payload.columnId) {
+          // Offline card originally created in this deleted lane, then moved to
+          // another surviving lane: retarget its add_card to the surviving lane.
+          const survivingColumnId = latestColumnByCard.get(op.tempId)
+          if (survivingColumnId && survivingColumnId !== payload.columnId) {
+            return { ...op, columnId: survivingColumnId }
+          }
+        }
+        if (op.type === 'move_positions') {
+          return {
+            ...op,
+            changes: op.changes.filter(
+              (c) =>
+                c.columnId !== payload.columnId &&
+                !localCardIds.has(c.cardId) &&
+                !realCardsMovedIntoColumn.has(c.cardId),
+            ),
+          }
+        }
+        return op
+      })
       .filter((op) => op.type !== 'move_positions' || op.changes.length > 0)
 
     const explicitDeleteOps: OutboxOp[] = []

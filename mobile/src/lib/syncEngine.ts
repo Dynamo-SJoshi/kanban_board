@@ -139,6 +139,7 @@ async function executeSingleOp(
   mapped?: { tempId: string; realId: string }
   earlyCount?: number
   skip?: boolean
+  remainingChanges?: { cardId: string; columnId: string; position: number }[]
 }> {
   switch (op.type) {
     case 'add_column': {
@@ -303,7 +304,10 @@ async function executeSingleOp(
       const readyChanges = op.changes.filter(
         (c) => !isTempId(c.cardId) && !isTempId(c.columnId),
       )
-      if (readyChanges.length === 0) return { skip: true }
+      const pendingChanges = op.changes.filter(
+        (c) => isTempId(c.cardId) || isTempId(c.columnId),
+      )
+      if (readyChanges.length === 0) return { skip: true, remainingChanges: pendingChanges }
 
       const results = await Promise.all(
         readyChanges.map((change) =>
@@ -316,7 +320,7 @@ async function executeSingleOp(
       )
       const failed = results.find((r) => r.error)
       if (failed?.error) throw failed.error
-      return {}
+      return pendingChanges.length > 0 ? { remainingChanges: pendingChanges } : {}
     }
 
     case 'record_early_completion': {
@@ -442,9 +446,24 @@ async function flushOutboxInternal(userId: string): Promise<FlushResult> {
         syncedCount++
       }
 
-      // Atomically remove ONLY currentOp.id from the live outbox (and rewrite
-      // any newly mapped tempId inside all remaining/concurrently-added ops).
-      liveOps = await removeOutboxOpById(userId, currentOp.id, outcome.mapped)
+      // If a mixed move_positions op synced its ready entries, keep only the
+      // still-pending temp entries in the outbox so nothing is dropped.
+      if (currentOp.type === 'move_positions' && outcome.remainingChanges && outcome.remainingChanges.length > 0) {
+        const pendingLeft = outcome.remainingChanges
+        liveOps = await updateOutboxOpById(userId, currentOp.id, (existing) =>
+          existing.type === 'move_positions'
+            ? { ...existing, changes: pendingLeft }
+            : existing,
+        )
+        // If all entries were pending, leave it for after parent inserts resolve.
+        if (outcome.skip) {
+          continue
+        }
+      } else {
+        // Atomically remove ONLY currentOp.id from the live outbox (and rewrite
+        // any newly mapped tempId inside all remaining/concurrently-added ops).
+        liveOps = await removeOutboxOpById(userId, currentOp.id, outcome.mapped)
+      }
     } catch (err) {
       const { message } = extractErrorInfo(err)
       lastError = message
@@ -479,7 +498,19 @@ async function flushOutboxInternal(userId: string): Promise<FlushResult> {
         const missing = getMissingParentTempId(currentOp, liveOps, droppedTempIds)
         if (missing) {
           droppedCount++
-          liveOps = await removeOutboxOpById(userId, currentOp.id)
+          try {
+            liveOps = await removeOutboxOpById(userId, currentOp.id)
+          } catch (storageErr) {
+            return {
+              syncedCount,
+              remainingCount: liveOps.length,
+              droppedCount,
+              idMap: newlyMapped,
+              latestEarlyCount,
+              skippedOffline: false,
+              lastError: extractErrorInfo(storageErr).message,
+            }
+          }
           continue
         }
         return {
@@ -501,12 +532,36 @@ async function flushOutboxInternal(userId: string): Promise<FlushResult> {
           droppedTempIds.add(currentOp.tempId)
         }
         droppedCount++
-        liveOps = await removeOutboxOpById(userId, currentOp.id)
+        try {
+          liveOps = await removeOutboxOpById(userId, currentOp.id)
+        } catch (storageErr) {
+          return {
+            syncedCount,
+            remainingCount: liveOps.length,
+            droppedCount,
+            idMap: newlyMapped,
+            latestEarlyCount,
+            skippedOffline: false,
+            lastError: extractErrorInfo(storageErr).message,
+          }
+        }
       } else {
-        liveOps = await updateOutboxOpById(userId, currentOp.id, (existing) => ({
-          ...existing,
-          attempts: nextAttempts,
-        }))
+        try {
+          liveOps = await updateOutboxOpById(userId, currentOp.id, (existing) => ({
+            ...existing,
+            attempts: nextAttempts,
+          }))
+        } catch (storageErr) {
+          return {
+            syncedCount,
+            remainingCount: liveOps.length,
+            droppedCount,
+            idMap: newlyMapped,
+            latestEarlyCount,
+            skippedOffline: false,
+            lastError: extractErrorInfo(storageErr).message,
+          }
+        }
         return {
           syncedCount,
           remainingCount: liveOps.length,
