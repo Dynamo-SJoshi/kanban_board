@@ -48,7 +48,7 @@ Both apps connect to the same Supabase tables, Row Level Security policies, and 
 | Idempotent early-completion counter | Yes | Yes |
 | Dark and light mode | Yes | Yes |
 | Reminders | Web Push (4× daily IST) | Local daily reminders and task alarms |
-| Auth | Email/password + forgot/reset password | Email/password (OAuth pending) |
+| Auth | Email/password + forgot/reset password | Email/password + forgot/reset password  |
 | Offline cache and background sync | No | Yes (`WorkManager`) |
 | App blocking (Northstar Sentry) | No | Yes (dev build or APK) |
 
@@ -65,7 +65,7 @@ The site ships as an installable PWA via `vite-plugin-pwa` with a custom `public
 ## Android app
 
 The Android client lives in `mobile/` and uses Expo SDK 58, React Native 0.88.2, React 19.3, TypeScript, and a local Kotlin native module at `mobile/modules/focus-guard`.
-
+The .apk file can be found at **[NorthStar.apk](https://github.com/Dynamo-SJoshi/Northstar/blob/main/NorthStar.apk)**.
 ### Offline sync
 
 Board snapshots and a per-user mutation outbox live in `AsyncStorage` (`src/lib/offlineStore.ts`). `src/lib/syncEngine.ts` flushes queued operations under a mutex with client UUID idempotency, atomic per-op removal, temp-ID rewriting (including Focus Guard due times and overrides), and compaction when a lane with moved cards is deleted offline. `src/lib/backgroundSync.ts` registers a `WorkManager` task through `expo-background-task` and `expo-task-manager` to sync when the app is closed.
@@ -189,8 +189,6 @@ npx eas-cli@latest build -p android --profile production
 Local native builds on React Native 0.88.2 require JDK 17 or 21, Android SDK 37 (`compileSdk 37` / `build-tools 37.0.0`), and NDK 27.1.12297006. More details are in [`mobile/README_V2.md`](mobile/README_V2.md).
 
 ## Known limits
-
-Google and GitHub sign-in buttons on Android aren't wired up yet (they need `expo-auth-session`), and password reset links still route to the web app. Email and password sign-in works on both clients.
 
 There is no automated test suite yet; checks currently rely on `tsc`, `eslint`, Vite/Expo bundle builds, and manual QA.
 
