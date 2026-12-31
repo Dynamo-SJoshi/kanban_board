@@ -1,0 +1,11 @@
+{
+  "name": "focus-guard",
+  "version": "1.0.0",
+  "description": "Ultra-lightweight local Expo native Android Focus Guard module for Northstar Board",
+  "main": "index.ts",
+  "types": "index.ts",
+  "private": true,
+  "peerDependencies": {
+    "expo": "*"
+  }
+}

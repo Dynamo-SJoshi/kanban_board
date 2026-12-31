@@ -10,7 +10,7 @@ export default defineConfig({
     tailwindcss(),
     VitePWA({
       registerType: 'autoUpdate',
-      includeAssets: ['favicon.webp', 'icon-512.webp', 'favicon.png', 'push-sw.js'],
+      includeAssets: ['favicon.webp', 'icon-512.webp', 'favicon.png'],
       workbox: {
         importScripts: ['push-sw.js'],
       },

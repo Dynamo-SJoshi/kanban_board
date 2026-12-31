@@ -1,0 +1,52 @@
+{
+  "expo": {
+    "name": "Northstar Board",
+    "slug": "northstar-board",
+    "scheme": "northstar",
+    "version": "2.0.0",
+    "orientation": "portrait",
+    "icon": "./assets/icon.png",
+    "userInterfaceStyle": "automatic",
+    "ios": {
+      "supportsTablet": true,
+      "bundleIdentifier": "com.northstar.board"
+    },
+    "android": {
+      "package": "com.northstar.board",
+      "allowBackup": false,
+      "adaptiveIcon": {
+        "backgroundColor": "#0f172a",
+        "foregroundImage": "./assets/android-icon-foreground.png",
+        "backgroundImage": "./assets/android-icon-background.png",
+        "monochromeImage": "./assets/android-icon-monochrome.png"
+      },
+      "predictiveBackGestureEnabled": false,
+      "permissions": [
+        "ACCESS_NETWORK_STATE",
+        "POST_NOTIFICATIONS",
+        "RECEIVE_BOOT_COMPLETED",
+        "VIBRATE"
+      ]
+    },
+    "web": {
+      "favicon": "./assets/favicon.webp"
+    },
+    "plugins": [
+      [
+        "expo-notifications",
+        {
+          "icon": "./assets/notification-icon.png",
+          "color": "#0891b2",
+          "defaultChannel": "northstar-reminders"
+        }
+      ],
+      "expo-background-task",
+      "./modules/focus-guard/app.plugin.js"
+    ],
+    "extra": {
+      "eas": {
+        "projectId": "28957e43-4745-4bec-ba76-1c125bdb7da6"
+      }
+    }
+  }
+}
